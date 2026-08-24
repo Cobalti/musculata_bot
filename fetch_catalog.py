@@ -131,14 +131,14 @@ def main():
     with open("real_tiers.json", "w", encoding="utf-8") as f:
         json.dump(tiers, f, ensure_ascii=False, indent=2)
 
-    print(f"\n✅ Готово:")
+    print("\n✅ Готово:")
     print(f"   real_products.json — {len(products)} товаров (в наличии, доступны к заказу)")
     print(f"   real_packs.json    — {len(packs)} паков")
     print(f"   real_tiers.json    — {len(tiers)} уровней членства (пока не подключаем в код)")
-    print(f"\nПаки, которые нашлись:")
+    print("\nПаки, которые нашлись:")
     for p in packs:
         print(f"   id={p['id']} | {p['name']} | {p['price']} ₽")
-    print(f"\nУровни членства, которые нашлись:")
+    print("\nУровни членства, которые нашлись:")
     for t in tiers:
         print(f"   id={t['id']} | {t['name']} | {t['price']} ₽")
 

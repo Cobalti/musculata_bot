@@ -4,7 +4,7 @@ import logging
 import os
 import telebot
 from telebot import types
-from datetime import datetime, timezone
+from datetime import datetime
 
 from config import BOT_TOKEN, ADMIN_CHAT_ID
 from products import PRODUCTS_BY_ID, category_by_index
@@ -16,7 +16,6 @@ import analytics
 from legal import CONSENT_TEXT
 from notifier import notify_admin
 from errors import safe_handler
-from checkout import price_breakdown
 from integrations import create_order
 import orders_db
 import subscriptions_db
@@ -41,6 +40,31 @@ logger = logging.getLogger("main")
 # одновременных тестировщиков; это чисто потоки ожидания сети, не нагрузка
 # на CPU, так что цена увеличения минимальна.
 bot = telebot.TeleBot(BOT_TOKEN, num_threads=16)
+
+
+def safe_answer_callback_query(call_id, text=None, show_alert=False):
+    """
+    Обёртка над bot.answer_callback_query — если Telegram отклоняет ответ
+    как "query is too old" (кнопка "протухла" — обычно при высокой
+    одновременной нагрузке от нескольких пользователей), просто тихо
+    логируем и идём дальше, НЕ роняя весь обработчик исключением.
+
+    ВАЖНО: answer_callback_query — почти всегда первая строка в каждом
+    обработчике (специально так сделано, чтобы отвечать до медленных
+    операций — см. errors.py). Раньше, если именно ЭТОТ вызов падал
+    с ошибкой, весь остальной код обработчика вообще не выполнялся —
+    пользователь не получал ни результата нажатия (каталог/карточка
+    товара просто не показывались), ни вменяемой причины, кроме общего
+    "что-то пошло не так". Теперь при этой конкретной, безобидной по
+    сути ошибке (Telegram просто не даёт закрыть "часики" на кнопке
+    чуть позже обычного) обработчик продолжает работать как ни в чём
+    не бывало — пользователь получает то, что запрашивал, просто без
+    визуального подтверждения нажатия на самой кнопке.
+    """
+    try:
+        bot.answer_callback_query(call_id, text, show_alert=show_alert)
+    except Exception as e:
+        logger.info("answer_callback_query не удался (не критично, продолжаем): %s", e)
 
 # Пока у нас нет реальных фотографий товаров — используем общую
 # картинку-заглушку. Когда будут настоящие фото, достаточно будет
@@ -276,7 +300,7 @@ def handle_consent_accept(call):
     user_id = call.from_user.id
     consent_db.give_consent(user_id)
     analytics.log_event(user_id, call.from_user.username, "consent_accepted")
-    bot.answer_callback_query(call.id, "Принято ⚔")
+    safe_answer_callback_query(call.id, "Принято ⚔")
 
     # Убираем кнопку из уже показанного уведомления и помечаем его принятым —
     # само уведомление остаётся в чате навсегда, как юридический текст.
@@ -318,7 +342,7 @@ def handle_catalog_button(message):
 @bot.callback_query_handler(func=lambda c: c.data == "catlist")
 @safe_handler(bot)
 def handle_catlist(call):
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     edit_content(
         call.message.chat.id,
         call.message.message_id,
@@ -368,7 +392,7 @@ def _pack_intro_text(tier_id) -> str:
 @safe_handler(bot)
 def handle_packs_list(call):
     """Список сундуков. Точка входа — кнопка внизу категорий каталога."""
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     user_id = call.from_user.id
     tier_id = subscriptions_db.get_active_tier_id(user_id)
     analytics.log_event(user_id, call.from_user.username, "view_packs")
@@ -442,10 +466,10 @@ def handle_pack_detail(call):
     pack_id = int(call.data.split(":")[1])
     pack = packs.get_pack(pack_id)
     if not pack:
-        bot.answer_callback_query(call.id, "Такого сундука нет")
+        safe_answer_callback_query(call.id, "Такого сундука нет")
         return
 
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     user_id = call.from_user.id
     tier_id = subscriptions_db.get_active_tier_id(user_id)
     analytics.log_event(user_id, call.from_user.username, "view_pack", pack["name"])
@@ -464,13 +488,13 @@ def handle_pack_add(call):
     pack_id = int(call.data.split(":")[1])
     pack = packs.get_pack(pack_id)
     if not pack:
-        bot.answer_callback_query(call.id, "Такого сундука нет")
+        safe_answer_callback_query(call.id, "Такого сундука нет")
         return
 
     user_id = call.from_user.id
     cart.add_item(user_id, pack_id, qty=1)
     analytics.log_event(user_id, call.from_user.username, "pack_added", pack["name"])
-    bot.answer_callback_query(call.id, f"Сундук «{pack['name']}» в корзине ⚔")
+    safe_answer_callback_query(call.id, f"Сундук «{pack['name']}» в корзине ⚔")
 
     # обновляем клавиатуру, чтобы показать счётчик в корзине
     import requests as _rq
@@ -488,7 +512,7 @@ def handle_pack_add(call):
 @bot.callback_query_handler(func=lambda c: c.data.startswith("cat:"))
 @safe_handler(bot)
 def handle_category_page(call):
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     _, cat_idx, page = call.data.split(":")
     cat_idx = int(cat_idx)
     page = int(page)
@@ -527,10 +551,10 @@ def handle_view_product(call):
     _, pid, page, cat_idx = call.data.split(":")
     product = PRODUCTS_BY_ID.get(int(pid))
     if not product:
-        bot.answer_callback_query(call.id, "Товар не найден")
+        safe_answer_callback_query(call.id, "Товар не найден")
         return
 
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     analytics.log_event(
         call.from_user.id,
         call.from_user.username,
@@ -574,11 +598,10 @@ def handle_add_to_cart(call):
     if product:
         analytics.log_event(user_id, call.from_user.username, "add_to_cart", product["name"])
 
-    bot.answer_callback_query(call.id, "Добавлено ⚔")
+    safe_answer_callback_query(call.id, "Добавлено ⚔")
 
     # Обновляем только клавиатуру под карточкой товара — через прямой
     # API, потому что клавиатура теперь эмодзи-словарь (не telebot-объект).
-    import json as _json
     import requests as _rq
     _rq.post(
         f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup",
@@ -612,7 +635,7 @@ def handle_cart_button(message):
 def handle_remove_item(call):
     pid = int(call.data.split(":")[1])
     cart.remove_item(call.from_user.id, pid)
-    bot.answer_callback_query(call.id, "Убрано из корзины")
+    safe_answer_callback_query(call.id, "Убрано из корзины")
     edit_or_resend(
         call.message.chat.id, call.from_user.id, call.message.message_id,
         cart.cart_text(call.from_user.id),
@@ -638,10 +661,10 @@ def handle_checkout(call):
     user_cart = cart.get_cart(user_id)
 
     if not user_cart:
-        bot.answer_callback_query(call.id, "Корзина пуста")
+        safe_answer_callback_query(call.id, "Корзина пуста")
         return
 
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     items_list = list(user_cart.keys())
 
     # Реферальная скидка 20% по Excel даётся на ПРИСЯГУ, а не на обычный
@@ -873,7 +896,6 @@ def _format_date(iso_str) -> str | None:
     if not iso_str:
         return None
     try:
-        from datetime import datetime
         return datetime.fromisoformat(iso_str).strftime("%d.%m.%Y")
     except Exception:
         return None
@@ -917,7 +939,7 @@ def handle_order_menu_button(message):
 @bot.callback_query_handler(func=lambda c: c.data == "order_menu")
 @safe_handler(bot)
 def handle_order_menu_callback(call):
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     _show_order_menu(call.message.chat.id, call.from_user.id, call.message.message_id)
 
 
@@ -973,10 +995,10 @@ def handle_tier_detail(call):
     tier_id = int(call.data.split(":")[1])
     tier = subscription_tiers.get_tier(tier_id)
     if not tier:
-        bot.answer_callback_query(call.id, "Такого уровня нет")
+        safe_answer_callback_query(call.id, "Такого уровня нет")
         return
 
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     user_id = call.from_user.id
     has_sub = subscriptions_db.has_active_subscription(user_id)
     current_tier_id = subscriptions_db.get_active_tier_id(user_id)
@@ -1003,16 +1025,16 @@ def handle_tier_subscribe(call):
     tier_id = int(call.data.split(":")[1])
     tier = subscription_tiers.get_tier(tier_id)
     if not tier:
-        bot.answer_callback_query(call.id, "Такого уровня нет")
+        safe_answer_callback_query(call.id, "Такого уровня нет")
         return
 
     user_id = call.from_user.id
     if subscriptions_db.has_active_subscription(user_id):
-        bot.answer_callback_query(call.id, "Ты уже в сообществе")
+        safe_answer_callback_query(call.id, "Ты уже в сообществе")
         return
 
     if not payments.is_configured():
-        bot.answer_callback_query(call.id, "Пока недоступно")
+        safe_answer_callback_query(call.id, "Пока недоступно")
         _shield = f'<tg-emoji emoji-id="{emoji_ids.SHIELD}">🛡</tg-emoji>'
         show_content(
             call.message.chat.id, user_id,
@@ -1023,7 +1045,7 @@ def handle_tier_subscribe(call):
         )
         return
 
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
 
     # Запоминаем выбор — та же логика, что и раньше: если что-то пойдёт не
     # так между выставлением счёта и оплатой, у нас есть след, какой
@@ -1197,13 +1219,13 @@ def handle_tier_switch(call):
     new_tier_id = int(call.data.split(":")[1])
     new_tier = subscription_tiers.get_tier(new_tier_id)
     if not new_tier:
-        bot.answer_callback_query(call.id, "Такого уровня нет")
+        safe_answer_callback_query(call.id, "Такого уровня нет")
         return
 
     user_id = call.from_user.id
     sub = subscriptions_db.get_subscription(user_id)
     if not sub or not subscriptions_db.has_active_subscription(user_id):
-        bot.answer_callback_query(call.id, "Активного членства нет")
+        safe_answer_callback_query(call.id, "Активного членства нет")
         return
 
     current_tier_id = sub.get("tier_id")
@@ -1211,7 +1233,7 @@ def handle_tier_switch(call):
     new_rank = subscription_tiers.tier_rank(new_tier_id)
 
     if new_rank <= current_rank:
-        bot.answer_callback_query(
+        safe_answer_callback_query(
             call.id,
             "Понижение тарифа пока настраивается — напиши в поддержку, поможем вручную",
             show_alert=True,
@@ -1219,7 +1241,7 @@ def handle_tier_switch(call):
         return
 
     if not payments.is_configured():
-        bot.answer_callback_query(call.id, "Пока недоступно")
+        safe_answer_callback_query(call.id, "Пока недоступно")
         _shield = f'<tg-emoji emoji-id="{emoji_ids.SHIELD}">🛡</tg-emoji>'
         show_content(
             call.message.chat.id, user_id,
@@ -1239,7 +1261,7 @@ def handle_tier_switch(call):
     price_diff_per_year = new_tier["price_year"] - current_tier["price_year"]
     prorated_price = round(price_diff_per_year * remaining_days / 365)
 
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
 
     if prorated_price <= 0:
         # Дней осталось так мало, что доплата вышла бы нулевой или
@@ -1286,16 +1308,15 @@ def handle_my_subscription(call):
     expires_at = None
     if sub and sub.get("expires_at"):
         try:
-            from datetime import datetime, timezone
             expires_at = datetime.fromisoformat(sub["expires_at"])
         except Exception:
             expires_at = None
 
     if not sub or not expires_at or expires_at <= datetime.now(expires_at.tzinfo):
-        bot.answer_callback_query(call.id, "Ты пока не в сообществе")
+        safe_answer_callback_query(call.id, "Ты пока не в сообществе")
         return
 
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     tier = subscription_tiers.get_tier(sub.get("tier_id"))
     is_frozen = subscriptions_db.is_frozen(user_id)
     _diamond = f'<tg-emoji emoji-id="{emoji_ids.DIAMOND}">💎</tg-emoji>'
@@ -1346,13 +1367,13 @@ def handle_freeze_prompt(call):
     """Показывает варианты срока заморозки (7/14/30 дней)."""
     user_id = call.from_user.id
     if not subscriptions_db.has_active_subscription(user_id):
-        bot.answer_callback_query(call.id, "Ты пока не в сообществе")
+        safe_answer_callback_query(call.id, "Ты пока не в сообществе")
         return
     if subscriptions_db.is_frozen(user_id):
-        bot.answer_callback_query(call.id, "Присяга уже на паузе")
+        safe_answer_callback_query(call.id, "Присяга уже на паузе")
         return
 
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     _drop = f'<tg-emoji emoji-id="{emoji_ids.DROP}">💧</tg-emoji>'
     edit_or_resend(
         call.message.chat.id, user_id, call.message.message_id,
@@ -1380,10 +1401,10 @@ def handle_freeze_do(call):
             "no_subscription": "Ты пока не в сообществе",
             "already_frozen": "Присяга уже на паузе",
         }
-        bot.answer_callback_query(call.id, messages.get(reason, "Не получилось"))
+        safe_answer_callback_query(call.id, messages.get(reason, "Не получилось"))
         return
 
-    bot.answer_callback_query(call.id, "Присяга заморожена ❄")
+    safe_answer_callback_query(call.id, "Присяга заморожена ❄")
     analytics.log_event(user_id, call.from_user.username, "subscription_frozen", f"{days} дней")
 
     _drop = f'<tg-emoji emoji-id="{emoji_ids.DROP}">💧</tg-emoji>'
@@ -1439,10 +1460,10 @@ def handle_pack4(call):
     """Экран пака №4 — доступен только участникам сообщества (и не во время паузы)."""
     user_id = call.from_user.id
     if not subscriptions_db.has_active_subscription(user_id):
-        bot.answer_callback_query(call.id, "Нужно вступить в сообщество")
+        safe_answer_callback_query(call.id, "Нужно вступить в сообщество")
         return
 
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     comp = pack4_db.get_current_composition()
     already_claimed = pack4_db.has_claimed(user_id)
 
@@ -1459,20 +1480,20 @@ def handle_pack4_claim(call):
     """Забрать пак №4 — раз в месяц, без повторов."""
     user_id = call.from_user.id
     if not subscriptions_db.has_active_subscription(user_id):
-        bot.answer_callback_query(call.id, "Нужно вступить в сообщество")
+        safe_answer_callback_query(call.id, "Нужно вступить в сообщество")
         return
 
     comp = pack4_db.get_current_composition()
     if not comp:
-        bot.answer_callback_query(call.id, "Состав ещё не объявлен")
+        safe_answer_callback_query(call.id, "Состав ещё не объявлен")
         return
 
     claimed_now = pack4_db.claim(user_id)
     if not claimed_now:
-        bot.answer_callback_query(call.id, "Уже забрал в этом месяце")
+        safe_answer_callback_query(call.id, "Уже забрал в этом месяце")
         return
 
-    bot.answer_callback_query(call.id, "Пак забран ⚔")
+    safe_answer_callback_query(call.id, "Пак забран ⚔")
     analytics.log_event(user_id, call.from_user.username, "pack4_claimed", comp["month_key"])
 
     # Бот не отправляет физически — просто честно сообщает админу, кому
@@ -1519,7 +1540,7 @@ def handle_stats(message):
         f"  Ожидает оплаты: {order_stats['pending']}\n"
         f"  Товар недоступен: {order_stats['missing_items']}\n\n"
         f"🛡 Активных участников сообщества: <b>{active_members}</b>\n\n"
-        f"⚔️ Реферальных связей: {ref_stats['total']} (из них оплатили присягу: {ref_stats['converted']})"
+        f"⚔️ Реферальных связей: {ref_stats['total']} (из них оплатили членство: {ref_stats['converted']})"
     )
     bot.send_message(message.chat.id, text, parse_mode="HTML")
 
@@ -1628,7 +1649,7 @@ def handle_pack4_setup_input(message):
 @safe_handler(bot)
 def handle_noop(call):
     """Кнопка-статус без действия."""
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
 
 
 # ---------- Настройки (пока тестовый раздел: согласие на ПД + поддержка) ----------
@@ -1654,7 +1675,7 @@ def handle_settings_consent(call):
     споров ("покажи, на что я соглашался") это должно быть доступно
     в любой момент, а не только в момент самого первого /start.
     """
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     edit_or_resend(
         call.message.chat.id, call.from_user.id, call.message.message_id, CONSENT_TEXT,
         reply_markup=keyboards.settings_consent_back_keyboard_dict(),
@@ -1665,7 +1686,7 @@ def handle_settings_consent(call):
 @safe_handler(bot)
 def handle_settings_revoke_confirm(call):
     """Промежуточный шаг — не отзываем по одному тапу, сначала подтверждение."""
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     _shield = f'<tg-emoji emoji-id="{emoji_ids.SHIELD}">🛡</tg-emoji>'
     edit_or_resend(
         call.message.chat.id, call.from_user.id, call.message.message_id,
@@ -1691,7 +1712,7 @@ def handle_settings_revoke_do(call):
     # а не сослался на старое (там кнопка уже убрана после первого принятия).
     state.clear_consent_message(user_id)
     analytics.log_event(user_id, call.from_user.username, "consent_revoked")
-    bot.answer_callback_query(call.id, "Согласие отозвано")
+    safe_answer_callback_query(call.id, "Согласие отозвано")
 
     _shield = f'<tg-emoji emoji-id="{emoji_ids.SHIELD}">🛡</tg-emoji>'
     edit_or_resend(
@@ -1706,7 +1727,7 @@ def handle_settings_revoke_do(call):
 @bot.callback_query_handler(func=lambda c: c.data == "settings:back")
 @safe_handler(bot)
 def handle_settings_back(call):
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     edit_or_resend(
         call.message.chat.id, call.from_user.id, call.message.message_id,
         f'<tg-emoji emoji-id="{emoji_ids.NEWS}">🗞</tg-emoji> <b>Настройки:</b>',
@@ -1717,7 +1738,7 @@ def handle_settings_back(call):
 @bot.callback_query_handler(func=lambda c: c.data == "settings:support")
 @safe_handler(bot)
 def handle_settings_support(call):
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     state.set_awaiting_support(call.from_user.id)
     _pencil = f'<tg-emoji emoji-id="{emoji_ids.PENCIL}">📝</tg-emoji>'
     edit_or_resend(
@@ -1766,7 +1787,7 @@ def handle_settings_exit(call):
     (основное меню) не затрагивается, потому что она живёт в отдельном
     сообщении.
     """
-    bot.answer_callback_query(call.id)
+    safe_answer_callback_query(call.id)
     try:
         bot.delete_message(call.message.chat.id, call.message.message_id)
     except Exception:
