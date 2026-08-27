@@ -61,8 +61,11 @@ def _init_db():
                 site_order_id INTEGER,
                 started_at    TEXT NOT NULL,
                 expires_at    TEXT NOT NULL,
+                frozen_from   TEXT,
                 frozen_until  TEXT,
-                access_granted INTEGER NOT NULL DEFAULT 0
+                access_granted INTEGER NOT NULL DEFAULT 0,
+                subscription_id TEXT,
+                revision      INTEGER NOT NULL DEFAULT 0
             )
             """
         )
@@ -75,6 +78,18 @@ def _init_db():
             pass
         try:
             conn.execute("ALTER TABLE subscriptions ADD COLUMN access_granted INTEGER NOT NULL DEFAULT 0")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            conn.execute("ALTER TABLE subscriptions ADD COLUMN frozen_from TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            conn.execute("ALTER TABLE subscriptions ADD COLUMN subscription_id TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            conn.execute("ALTER TABLE subscriptions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
         except sqlite3.OperationalError:
             pass
         conn.execute(
@@ -181,9 +196,10 @@ def activate_subscription(telegram_id: int, site_order_id: int | None = None,
                             tier_id: int | None = None) -> None:
     """
     Активирует подписку на SUBSCRIPTION_DAYS дней от текущего момента.
-    Вызывается из вебхука payment-success с type="subscription".
+    Вызывается из main.py, handle_successful_payment — оплата членства
+    идёт через Telegram Payments (ЮKassa), не через сайт.
 
-    Если tier_id не передан явно сайтом — берём его из pending_subscriptions
+    Если tier_id не передан явно — берём из pending_subscriptions
     (см. record_pending_subscription): то, что пользователь выбрал перед
     уходом на оплату.
     """
@@ -199,20 +215,36 @@ def activate_subscription(telegram_id: int, site_order_id: int | None = None,
 
     now = _now()
     expires = now + timedelta(days=SUBSCRIPTION_DAYS)
+
+    # subscription_id — постоянный ID присяги для синхронизации с сайтом
+    # (см. oath_sync.py). Генерируем один раз, при самой первой
+    # активации — дальше он не меняется, даже если членство истекало и
+    # оформляется заново (наша схема хранит одну строку на telegram_id,
+    # переиспользуемую при любой активации — см. ON CONFLICT DO UPDATE
+    # ниже). Если Фёдор скажет, что после полного истечения нужен НОВЫЙ
+    # subscription_id — меняется только эта строчка.
+    existing = get_subscription(telegram_id)
+    subscription_id = (
+        existing["subscription_id"]
+        if existing and existing.get("subscription_id")
+        else f"sub-{telegram_id}"
+    )
+
     with _connect() as conn:
         conn.execute(
             """
-            INSERT INTO subscriptions (telegram_id, status, tier_id, tier_name, site_order_id, started_at, expires_at)
-            VALUES (?, 'active', ?, ?, ?, ?, ?)
+            INSERT INTO subscriptions (telegram_id, status, tier_id, tier_name, site_order_id, started_at, expires_at, subscription_id)
+            VALUES (?, 'active', ?, ?, ?, ?, ?, ?)
             ON CONFLICT(telegram_id) DO UPDATE SET
                 status = 'active',
                 tier_id = excluded.tier_id,
                 tier_name = excluded.tier_name,
                 site_order_id = excluded.site_order_id,
                 started_at = excluded.started_at,
-                expires_at = excluded.expires_at
+                expires_at = excluded.expires_at,
+                subscription_id = excluded.subscription_id
             """,
-            (telegram_id, tier_id, tier_name, site_order_id, now.isoformat(), expires.isoformat()),
+            (telegram_id, tier_id, tier_name, site_order_id, now.isoformat(), expires.isoformat(), subscription_id),
         )
     logger.info(
         "Подписка активирована: telegram_id=%s уровень=%s до %s",
@@ -319,8 +351,8 @@ def freeze_subscription(telegram_id: int, days: int) -> dict:
 
     with _connect() as conn:
         conn.execute(
-            "UPDATE subscriptions SET frozen_until = ?, expires_at = ? WHERE telegram_id = ?",
-            (frozen_until.isoformat(), new_expires.isoformat(), telegram_id),
+            "UPDATE subscriptions SET frozen_from = ?, frozen_until = ?, expires_at = ? WHERE telegram_id = ?",
+            (now.isoformat(), frozen_until.isoformat(), new_expires.isoformat(), telegram_id),
         )
     logger.info(
         "Подписка заморожена: telegram_id=%s на %s дней, до %s, новая дата окончания %s",
@@ -399,6 +431,62 @@ def count_active_members() -> int:
         rows = conn.execute("SELECT expires_at FROM subscriptions WHERE status = 'active'").fetchall()
     now = _now()
     return sum(1 for row in rows if datetime.fromisoformat(row["expires_at"]) > now)
+
+
+def bump_revision(telegram_id: int) -> int:
+    """
+    Атомарно увеличивает revision этой присяги на 1 и возвращает новое
+    значение — вызывать РОВНО ОДИН РАЗ перед тем, как собрать и отправить
+    очередное событие в oath_sync.py (revision должна строго расти,
+    иначе сайт Фёдора отклонит событие с HTTP 409 — см. документацию,
+    п. 8 "Идемпотентность и порядок событий").
+
+    UPDATE ... RETURNING — атомарная операция на уровне SQLite, поэтому
+    даже если два события для одного telegram_id почему-то собираются
+    "одновременно" (два потока/процесса), гонки за один и тот же номер
+    revision не будет — каждый вызов получит свой уникальный следующий номер.
+    """
+    with _connect() as conn:
+        row = conn.execute(
+            "UPDATE subscriptions SET revision = revision + 1 WHERE telegram_id = ? RETURNING revision",
+            (telegram_id,),
+        ).fetchone()
+    return row["revision"] if row else 0
+
+
+def set_freeze_dates(telegram_id: int, frozen_from: str | None, frozen_until: str | None) -> None:
+    """
+    Отдельная запись пары frozen_from/frozen_until — используется
+    oath_sync.py, чтобы собрать событие synchronization с актуальными
+    датами заморозки. freeze_subscription() уже пишет frozen_until сама
+    (см. выше) — эта функция дополнительно проставляет frozen_from
+    (которого раньше не было в схеме) и умеет сбрасывать оба поля в
+    null при снятии заморозки.
+    """
+    with _connect() as conn:
+        conn.execute(
+            "UPDATE subscriptions SET frozen_from = ?, frozen_until = ? WHERE telegram_id = ?",
+            (frozen_from, frozen_until, telegram_id),
+        )
+
+
+def get_expired_freezes() -> list[dict]:
+    """
+    Присяги, у которых frozen_until уже в прошлом, но мы ЕЩЁ НЕ сообщили
+    об этом сайту (frozen_from/frozen_until у нас в базе всё ещё
+    заполнены, не сброшены). По документации сайта состояние 'frozen'
+    вычисляется у него по датам автоматически (не нужно отдельное
+    событие для 'разморозки' как таковой) — НО чтобы прибрать за собой
+    ЛОКАЛЬНО (не тащить старые даты заморозки вечно) и на всякий случай
+    явно уведомить сайт о снятии, используется эта функция в фоновой
+    сверке (см. run.py, start_unfreeze_detection).
+    """
+    with _connect() as conn:
+        rows = conn.execute(
+            "SELECT * FROM subscriptions WHERE frozen_until IS NOT NULL"
+        ).fetchall()
+    now = _now()
+    return [dict(row) for row in rows if datetime.fromisoformat(row["frozen_until"]) <= now]
 
 
 _init_db()

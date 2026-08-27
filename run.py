@@ -35,6 +35,8 @@ import time
 
 import main as bot_main
 import order_access
+import oath_sync
+import subscriptions_db
 from config import PUBLIC_WEBHOOK_URL, TELEGRAM_WEBHOOK_SECRET
 
 logger = logging.getLogger("run")
@@ -109,6 +111,68 @@ def start_order_access_reconciliation(interval_seconds: int = 900):
     logger.info("Фоновая сверка доступа Сообщества запущена (каждые %s сек.)", interval_seconds)
 
 
+def start_oath_events_retry(interval_seconds: int = 30):
+    """
+    Раз в interval_seconds (по умолчанию каждые 30 сек.) досылает
+    события синхронизации присяги с сайтом, которые не удалось
+    отправить с первого раза (см. oath_sync.py, oath_events_db.py) —
+    задержки между попытками 60/300/900 сек. заданы в самой очереди,
+    здесь просто регулярно проверяем, не пора ли уже что-то повторить.
+    """
+    def _loop():
+        while True:
+            time.sleep(interval_seconds)
+            try:
+                oath_sync.process_due_events()
+            except Exception:
+                logger.exception("Ошибка при обработке очереди событий синхронизации присяги")
+
+    thread = threading.Thread(target=_loop, daemon=True)
+    thread.start()
+    logger.info("Фоновая отправка событий синхронизации присяги запущена (каждые %s сек.)", interval_seconds)
+
+
+def start_unfreeze_detection(interval_seconds: int = 300):
+    """
+    Раз в interval_seconds (по умолчанию каждые 5 минут) ищет присяги,
+    у которых заморозка уже истекла по дате, но мы ещё не сообщили об
+    этом сайту и не прибрали за собой локально (frozen_from/frozen_until
+    у нас в базе всё ещё заполнены). Отправляет событие с этими полями,
+    сброшенными в null, и очищает их у себя.
+
+    По документации сайта состояние 'frozen' у него и так вычисляется
+    автоматически по датам (события специально ждать не обязано) — эта
+    задача скорее про порядок в НАШЕЙ базе и подстраховку на случай,
+    если что-то в вычислениях на его стороне зависит именно от явного
+    события, а не только от сравнения дат.
+    """
+    def _loop():
+        while True:
+            time.sleep(interval_seconds)
+            try:
+                expired = subscriptions_db.get_expired_freezes()
+                for sub in expired:
+                    telegram_id = sub["telegram_id"]
+                    oath_sync.send_freeze_update(
+                        telegram_id=telegram_id,
+                        tier_id=sub["tier_id"],
+                        subscription_id=sub["subscription_id"],
+                        revision=subscriptions_db.bump_revision(telegram_id),
+                        starts_at=sub["started_at"],
+                        expires_at=sub["expires_at"],
+                        frozen_from=None,
+                        frozen_until=None,
+                    )
+                    subscriptions_db.set_freeze_dates(telegram_id, None, None)
+                    logger.info("Заморозка снята (истёк срок): telegram_id=%s", telegram_id)
+            except Exception:
+                logger.exception("Ошибка при проверке истёкших заморозок")
+
+    thread = threading.Thread(target=_loop, daemon=True)
+    thread.start()
+    logger.info("Фоновая проверка истёкших заморозок запущена (каждые %s сек.)", interval_seconds)
+
+
 def main():
     # Реальная диагностика сервера (не слепое "Бот запущен") — пишет в
     # консоль/лог только при смене статуса. Плюс фоновая проверка каждые
@@ -119,6 +183,8 @@ def main():
 
     register_telegram_webhook()
     start_order_access_reconciliation()
+    start_oath_events_retry()
+    start_unfreeze_detection()
 
     # Больше нет бесконечного polling-цикла как "сердца" процесса (сами
     # сообщения обрабатывает gunicorn/wsgi.py) — но процесс всё равно

@@ -26,6 +26,7 @@ import health_check
 import pack4_db
 import payments
 import order_access
+import oath_sync
 import emoji_ui
 import emoji_ids
 import packs
@@ -1110,6 +1111,19 @@ def handle_successful_payment(message):
         subscriptions_db.change_tier(telegram_id, new_tier_id, new_tier_name)
         analytics.log_event(telegram_id, message.from_user.username, "tier_switch_paid", new_tier_name)
 
+        # Сообщаем сайту о смене уровня — от этого зависит скидка на паки
+        # и бесплатная доставка (см. subscription_doc.pdf).
+        sub_after_switch = subscriptions_db.get_subscription(telegram_id)
+        oath_sync.send_level_changed(
+            telegram_id=telegram_id,
+            new_tier_id=new_tier_id,
+            subscription_id=sub_after_switch["subscription_id"],
+            revision=subscriptions_db.bump_revision(telegram_id),
+            starts_at=sub_after_switch["started_at"],
+            expires_at=sub_after_switch["expires_at"],
+            payment_id=payload,
+        )
+
         _diamond = f'<tg-emoji emoji-id="{emoji_ids.DIAMOND}">💎</tg-emoji>'
         bot.send_message(
             message.chat.id,
@@ -1130,6 +1144,19 @@ def handle_successful_payment(message):
     subscriptions_db.record_pending_subscription(telegram_id, tier_id)
     subscriptions_db.activate_subscription(telegram_id, tier_id=tier_id)
     analytics.log_event(telegram_id, message.from_user.username, "membership_paid", str(tier_id))
+
+    # Сообщаем сайту об активации — от этого зависит скидка на паки и
+    # бесплатная доставка (см. subscription_doc.pdf).
+    sub = subscriptions_db.get_subscription(telegram_id)
+    oath_sync.send_activated(
+        telegram_id=telegram_id,
+        tier_id=tier_id,
+        subscription_id=sub["subscription_id"],
+        revision=subscriptions_db.bump_revision(telegram_id),
+        starts_at=sub["started_at"],
+        expires_at=sub["expires_at"],
+        payment_id=payload,
+    )
 
     tier = subscription_tiers.get_tier(tier_id)
     tier_name = tier["name"] if tier else "Сообщество"
@@ -1186,6 +1213,20 @@ def _notify_referral_conversion(telegram_id: int):
             if new_expires:
                 months = extra_days // 30
                 text += f"\nЧленство продлено на {months} мес. — теперь действует до {new_expires[:10]}."
+
+                # Сообщаем сайту о продлении — иначе он будет думать, что
+                # присяга истекает раньше, чем на самом деле.
+                sub = subscriptions_db.get_subscription(referrer_id)
+                if sub:
+                    oath_sync.send_renewed(
+                        telegram_id=referrer_id,
+                        tier_id=sub["tier_id"],
+                        subscription_id=sub["subscription_id"],
+                        revision=subscriptions_db.bump_revision(referrer_id),
+                        starts_at=sub["started_at"],
+                        expires_at=sub["expires_at"],
+                        payment_id=f"referral-milestone-{result['milestone_reached']}",
+                    )
         if merch_gift:
             text += f"\n🎁 Тебе полагается: {merch_gift} — свяжемся с тобой отдельно."
 
@@ -1406,6 +1447,20 @@ def handle_freeze_do(call):
 
     safe_answer_callback_query(call.id, "Присяга заморожена ❄")
     analytics.log_event(user_id, call.from_user.username, "subscription_frozen", f"{days} дней")
+
+    # Сообщаем сайту о заморозке — во время неё скидка и бесплатная
+    # доставка не должны применяться (см. subscription_doc.pdf, п.6).
+    sub = subscriptions_db.get_subscription(user_id)
+    oath_sync.send_freeze_update(
+        telegram_id=user_id,
+        tier_id=sub["tier_id"],
+        subscription_id=sub["subscription_id"],
+        revision=subscriptions_db.bump_revision(user_id),
+        starts_at=sub["started_at"],
+        expires_at=sub["expires_at"],
+        frozen_from=sub["frozen_from"],
+        frozen_until=sub["frozen_until"],
+    )
 
     _drop = f'<tg-emoji emoji-id="{emoji_ids.DROP}">💧</tg-emoji>'
     frozen_until = _format_date(result["frozen_until"])
