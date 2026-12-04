@@ -1,42 +1,7 @@
-"""
-subscriptions_db.py — статус подписки "Орден" по каждому пользователю.
-
-ВАЖНО: подписка — это один из трёх УРОВНЕЙ Ордена (Оруженосец, Рыцарь,
-Военачальник — см. subscription_tiers.py), а НЕ пак. Паки — обычные
-товары каталога; подписка лишь даёт на них скидку 5/10/15%.
-Подписка не кладётся в корзину — оплата идёт напрямую на сайте.
-
-Хранится отдельно от orders_db.py, потому что подписка — это состояние
-(активна/нет, до какой даты, какой тариф), а не разовое событие заказа.
-
-СХЕМА:
-    subscriptions (
-        telegram_id    -- PK, кто подписан
-        status         -- 'active' / 'inactive'
-        tier_id        -- ID уровня (20001/20002/20003 из subscription_tiers.py)
-        tier_name      -- имя уровня на момент активации (для истории —
-                          если уровни переименуют, старая подписка не
-                          "поедет" вслед за новым названием)
-        site_order_id  -- order_id, которым сайт подтвердил оплату
-        started_at     -- когда активирована
-        expires_at     -- когда истекает (started_at + 365 дней)
-        frozen_until   -- если подписка сейчас на паузе (ТЗ п. 3.5,
-                          "заморозка до 30 дней") — до какой даты доступ
-                          приостановлен. NULL, если заморозки нет/закончилась.
-    )
-
-    pending_subscriptions (
-        telegram_id    -- PK
-        tier_id        -- какой уровень выбрал перед тем, как уйти платить
-        requested_at   -- когда нажал "Оформить подписку"
-    )
-    Нужно потому, что вебхук payment-success от сайта (пока не согласовано
-    окончательно с Фёдором) может не возвращать tier_id обратно — тогда
-    activate_subscription() подстрахует себя, взяв последний "запрос на
-    оплату" этого пользователя отсюда.
-"""
+"""SQLite для подписок, счетов Telegram и событий синхронизации после оплаты."""
 
 import sqlite3
+import time
 import os
 import logging
 from datetime import datetime, timedelta, timezone
@@ -44,13 +9,16 @@ from contextlib import contextmanager
 
 logger = logging.getLogger("subscriptions_db")
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "subscriptions.db")
+DB_PATH = os.path.join(os.environ.get("MUSCULATA_DATA_DIR", os.path.dirname(__file__)), "subscriptions.db")
 SUBSCRIPTION_DAYS = 365
 MAX_FREEZE_DAYS = 30  # ТЗ по подпискам, п. 3.5: "заморозка до 30 дней"
+TELEGRAM_UPDATE_LEASE_SECONDS = 120
+TELEGRAM_UPDATE_RETENTION_SECONDS = 3 * 86400
 
 
 def _init_db():
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS subscriptions (
@@ -69,9 +37,7 @@ def _init_db():
             )
             """
         )
-        # Миграция для БД, созданных ДО появления заморозки/доступа в канал —
-        # CREATE TABLE IF NOT EXISTS не добавит новую колонку в уже
-        # существующую таблицу, поэтому досоздаём отдельно, если их нет.
+        # Добавляем недостающие столбцы в базы прежних версий.
         try:
             conn.execute("ALTER TABLE subscriptions ADD COLUMN frozen_until TEXT")
         except sqlite3.OperationalError:
@@ -101,17 +67,83 @@ def _init_db():
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS telegram_invoices (
+                payload TEXT PRIMARY KEY,
+                telegram_id INTEGER NOT NULL,
+                tier_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL,
+                currency TEXT NOT NULL,
+                is_upgrade INTEGER NOT NULL,
+                telegram_charge_id TEXT UNIQUE,
+                provider_charge_id TEXT UNIQUE
+            )
+            """
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS paid_site_subscriptions (order_id TEXT NOT NULL PRIMARY KEY)"
+        )
+        order_id_type = conn.execute("PRAGMA table_info(paid_site_subscriptions)").fetchone()["type"]
+        if order_id_type.upper() == "INTEGER":
+            conn.execute("ALTER TABLE paid_site_subscriptions RENAME TO paid_site_subscriptions_integer")
+            conn.execute("CREATE TABLE paid_site_subscriptions (order_id TEXT NOT NULL PRIMARY KEY)")
+            conn.execute(
+                """
+                INSERT INTO paid_site_subscriptions (order_id)
+                SELECT CAST(order_id AS TEXT) FROM paid_site_subscriptions_integer
+                """
+            )
+            conn.execute("DROP TABLE paid_site_subscriptions_integer")
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO paid_site_subscriptions (order_id)
+            SELECT CAST(site_order_id AS TEXT) FROM subscriptions WHERE site_order_id IS NOT NULL
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS legacy_telegram_payments (
+                telegram_charge_id TEXT NOT NULL PRIMARY KEY,
+                provider_charge_id TEXT NOT NULL,
+                invoice_payload TEXT NOT NULL,
+                payer_id INTEGER NOT NULL,
+                amount INTEGER NOT NULL,
+                currency TEXT NOT NULL,
+                recorded_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS telegram_updates (
+                update_id INTEGER PRIMARY KEY,
+                owner TEXT,
+                expires_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS telegram_updates_expiry ON telegram_updates (expires_at)")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS payment_oath_events (
+                payment_id TEXT PRIMARY KEY,
+                telegram_id INTEGER NOT NULL,
+                tier_id INTEGER NOT NULL,
+                is_upgrade INTEGER NOT NULL,
+                subscription_id TEXT NOT NULL,
+                revision INTEGER NOT NULL,
+                starts_at TEXT NOT NULL,
+                expires_at TEXT NOT NULL,
+                occurred_at TEXT NOT NULL
+            )
+            """
+        )
 
 
 @contextmanager
 def _connect():
-    # timeout=10 + WAL + busy_timeout — защита от "database is locked" при
-    # конкурентном доступе. Особенно важно, если на сервере на короткое
-    # время оказываются запущены ДВА инстанса бота одновременно (например,
-    # во время рестарта хостингом) — без этого одновременная запись из
-    # двух процессов может уронить чтение/запись с ошибкой, и пользователь
-    # получит тишину вместо ответа (см. errors.py — раньше такая ошибка
-    # вообще не долетала до юзера).
+    # WAL и busy_timeout снижают риск ошибки при конкурентной записи.
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=10000")
@@ -127,34 +159,63 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def has_active_subscription(telegram_id: int) -> bool:
-    """
-    Главная проверка — используется при показе состава пака и статуса Ордена.
+def claim_telegram_update(update_id: int, owner: str) -> str:
+    now = int(time.time())
+    with _connect() as conn:
+        conn.execute("DELETE FROM telegram_updates WHERE expires_at <= ?", (now,))
+        inserted = conn.execute(
+            """
+            INSERT INTO telegram_updates (update_id, owner, expires_at) VALUES (?, ?, ?)
+            ON CONFLICT (update_id) DO NOTHING
+            """,
+            (update_id, owner, now + TELEGRAM_UPDATE_LEASE_SECONDS),
+        )
+        if inserted.rowcount:
+            return "claimed"
+        row = conn.execute("SELECT owner FROM telegram_updates WHERE update_id = ?", (update_id,)).fetchone()
+        return "busy" if row["owner"] is not None else "processed"
 
-    Во время заморозки (frozen_until в будущем) возвращает False — доступ
-    приостановлен, хотя сама подписка (и дата её окончания) никуда не
-    делась. Это соответствует ТЗ: "контент сохраняется, доступ
-    приостанавливается".
-    """
+
+def finish_telegram_update(update_id: int, owner: str, *, processed: bool) -> bool:
+    with _connect() as conn:
+        if processed:
+            result = conn.execute(
+                "UPDATE telegram_updates SET owner = NULL, expires_at = ? WHERE update_id = ? AND owner = ?",
+                (int(time.time()) + TELEGRAM_UPDATE_RETENTION_SECONDS, update_id, owner),
+            )
+        else:
+            result = conn.execute(
+                "DELETE FROM telegram_updates WHERE update_id = ? AND owner = ?", (update_id, owner),
+            )
+        return bool(result.rowcount)
+
+
+def has_active_subscription(telegram_id: int) -> bool:
+    """Проверяет срок подписки и отсутствие текущей заморозки."""
     with _connect() as conn:
         row = conn.execute(
             "SELECT expires_at, frozen_until FROM subscriptions WHERE telegram_id = ? AND status = 'active'",
             (telegram_id,),
         ).fetchone()
+    return _subscription_is_active(row)
+
+
+def _subscription_is_active(row: sqlite3.Row | None) -> bool:
     if not row:
         return False
+    now = _now()
     expires_at = datetime.fromisoformat(row["expires_at"])
-    if expires_at <= _now():
+    if expires_at <= now:
         return False
     if row["frozen_until"]:
         frozen_until = datetime.fromisoformat(row["frozen_until"])
-        if frozen_until > _now():
+        if frozen_until > now:
             return False
     return True
 
 
 def get_subscription(telegram_id: int) -> dict | None:
-    """Полная информация о подписке — для экрана 'Орден' (тариф, дата окончания)."""
+    """Возвращает запись подписки для пользователя."""
     with _connect() as conn:
         row = conn.execute(
             "SELECT * FROM subscriptions WHERE telegram_id = ?",
@@ -164,11 +225,7 @@ def get_subscription(telegram_id: int) -> dict | None:
 
 
 def record_pending_subscription(telegram_id: int, tier_id: int) -> None:
-    """
-    Запоминает, какой уровень пользователь выбрал перед уходом на оплату —
-    вызывается сразу перед созданием запроса на сайт (см. main.py,
-    handle_tier_subscribe). Один пользователь — одно ожидание одновременно.
-    """
+    """Сохраняет выбранный тариф до подтверждения оплаты."""
     with _connect() as conn:
         conn.execute(
             """
@@ -182,33 +239,29 @@ def record_pending_subscription(telegram_id: int, tier_id: int) -> None:
         )
 
 
-def _pop_pending_tier_id(telegram_id: int) -> int | None:
-    with _connect() as conn:
-        row = conn.execute(
-            "SELECT tier_id FROM pending_subscriptions WHERE telegram_id = ?",
-            (telegram_id,),
-        ).fetchone()
-        conn.execute("DELETE FROM pending_subscriptions WHERE telegram_id = ?", (telegram_id,))
+def _pending_tier_id(conn, telegram_id: int) -> int | None:
+    row = conn.execute(
+        "SELECT tier_id FROM pending_subscriptions WHERE telegram_id = ?",
+        (telegram_id,),
+    ).fetchone()
     return row["tier_id"] if row else None
 
 
 def activate_subscription(telegram_id: int, site_order_id: int | None = None,
                             tier_id: int | None = None) -> None:
-    """
-    Активирует подписку на SUBSCRIPTION_DAYS дней от текущего момента.
-    Вызывается из main.py, handle_successful_payment — оплата членства
-    идёт через Telegram Payments (ЮKassa), не через сайт.
+    """Активирует членство. Если tier_id не передан, берёт выбранный тариф из pending_subscriptions."""
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _activate_subscription(conn, telegram_id, site_order_id, tier_id)
 
-    Если tier_id не передан явно — берём из pending_subscriptions
-    (см. record_pending_subscription): то, что пользователь выбрал перед
-    уходом на оплату.
-    """
-    import subscription_tiers  # локальный импорт — избегаем циклических зависимостей
+
+def _activate_subscription(conn: sqlite3.Connection, telegram_id: int,
+                           site_order_id: int | None, tier_id: int | None) -> None:
+    import subscription_tiers
 
     if tier_id is None:
-        tier_id = _pop_pending_tier_id(telegram_id)
-    else:
-        _pop_pending_tier_id(telegram_id)  # на всякий случай чистим "хвост" ожидания
+        tier_id = _pending_tier_id(conn, telegram_id)
+    conn.execute("DELETE FROM pending_subscriptions WHERE telegram_id = ?", (telegram_id,))
 
     tier = subscription_tiers.get_tier(tier_id) if tier_id else None
     tier_name = tier["name"] if tier else "Неизвестный уровень"
@@ -216,23 +269,9 @@ def activate_subscription(telegram_id: int, site_order_id: int | None = None,
     now = _now()
     expires = now + timedelta(days=SUBSCRIPTION_DAYS)
 
-    # subscription_id — постоянный ID присяги для синхронизации с сайтом
-    # (см. oath_sync.py). Генерируем один раз, при самой первой
-    # активации — дальше он не меняется, даже если членство истекало и
-    # оформляется заново (наша схема хранит одну строку на telegram_id,
-    # переиспользуемую при любой активации — см. ON CONFLICT DO UPDATE
-    # ниже). Если Фёдор скажет, что после полного истечения нужен НОВЫЙ
-    # subscription_id — меняется только эта строчка.
-    existing = get_subscription(telegram_id)
-    subscription_id = (
-        existing["subscription_id"]
-        if existing and existing.get("subscription_id")
-        else f"sub-{telegram_id}"
-    )
-
-    with _connect() as conn:
-        conn.execute(
-            """
+    # Сохраняем постоянный subscription_id при повторной активации.
+    conn.execute(
+        """
             INSERT INTO subscriptions (telegram_id, status, tier_id, tier_name, site_order_id, started_at, expires_at, subscription_id)
             VALUES (?, 'active', ?, ?, ?, ?, ?, ?)
             ON CONFLICT(telegram_id) DO UPDATE SET
@@ -242,14 +281,137 @@ def activate_subscription(telegram_id: int, site_order_id: int | None = None,
                 site_order_id = excluded.site_order_id,
                 started_at = excluded.started_at,
                 expires_at = excluded.expires_at,
-                subscription_id = excluded.subscription_id
-            """,
-            (telegram_id, tier_id, tier_name, site_order_id, now.isoformat(), expires.isoformat(), subscription_id),
-        )
+                subscription_id = COALESCE(NULLIF(subscriptions.subscription_id, ''), excluded.subscription_id)
+        """,
+        (telegram_id, tier_id, tier_name, site_order_id, now.isoformat(), expires.isoformat(), f"sub-{telegram_id}"),
+    )
     logger.info(
         "Подписка активирована: telegram_id=%s уровень=%s до %s",
         telegram_id, tier_name, expires.isoformat(),
     )
+
+
+def apply_site_subscription_payment(order_id: int, telegram_id: int, tier_id: int | None) -> str:
+    import subscription_tiers
+
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        inserted = conn.execute(
+            "INSERT INTO paid_site_subscriptions (order_id) VALUES (?) ON CONFLICT DO NOTHING",
+            (str(order_id),),
+        )
+        if not inserted.rowcount:
+            return "duplicate"
+        chosen_tier = _pending_tier_id(conn, telegram_id) if tier_id is None else tier_id
+        if not subscription_tiers.get_tier(chosen_tier):
+            conn.rollback()
+            return "invalid"
+        _activate_subscription(conn, telegram_id, order_id, chosen_tier)
+        return "applied"
+
+
+def save_telegram_invoice(payload: str, telegram_id: int, tier_id: int, amount: int,
+                          currency: str, is_upgrade: bool) -> None:
+    with _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO telegram_invoices (payload, telegram_id, tier_id, amount, currency, is_upgrade)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (payload, telegram_id, tier_id, amount, currency, is_upgrade),
+        )
+
+
+def get_telegram_invoice(payload: str) -> dict | None:
+    with _connect() as conn:
+        row = conn.execute("SELECT * FROM telegram_invoices WHERE payload = ?", (payload,)).fetchone()
+    return dict(row) if row else None
+
+
+def record_telegram_payment_for_review(telegram_charge_id: str, provider_charge_id: str,
+                                       payload: str, payer_id: int, amount: int, currency: str) -> bool:
+    """Сохраняет неприменённое списание в существующий реестр сверки."""
+    with _connect() as conn:
+        inserted = conn.execute(
+            """
+            INSERT INTO legacy_telegram_payments
+                (telegram_charge_id, provider_charge_id, invoice_payload, payer_id, amount, currency, recorded_at)
+            SELECT ?, ?, ?, ?, ?, ?, ?
+            WHERE NOT EXISTS (SELECT 1 FROM telegram_invoices WHERE telegram_charge_id = ?)
+            ON CONFLICT (telegram_charge_id) DO NOTHING
+            """,
+            (telegram_charge_id, provider_charge_id, payload, payer_id, amount, currency,
+             _now().isoformat(), telegram_charge_id),
+        )
+        return bool(inserted.rowcount)
+
+
+def apply_telegram_payment(invoice: dict, telegram_charge_id: str, provider_charge_id: str) -> bool:
+    import subscription_tiers
+
+    telegram_id = invoice["telegram_id"]
+    tier_id = invoice["tier_id"]
+    with _connect() as conn:
+        claimed = conn.execute(
+            """
+            UPDATE OR IGNORE telegram_invoices
+            SET telegram_charge_id = ?, provider_charge_id = ?
+            WHERE payload = ? AND telegram_charge_id IS NULL
+            """,
+            (telegram_charge_id, provider_charge_id, invoice["payload"]),
+        )
+        if not claimed.rowcount:
+            recorded = conn.execute(
+                "SELECT telegram_charge_id, provider_charge_id FROM telegram_invoices WHERE payload = ?",
+                (invoice["payload"],),
+            ).fetchone()
+            if recorded is None or tuple(recorded) != (telegram_charge_id, provider_charge_id):
+                logger.error("Конфликт идентификаторов оплаты Telegram: charge_id=%s", telegram_charge_id)
+            return False
+        if invoice["is_upgrade"]:
+            tier = subscription_tiers.get_tier(tier_id)
+            current = conn.execute(
+                "SELECT tier_id FROM subscriptions WHERE telegram_id = ?", (telegram_id,),
+            ).fetchone()
+            if (
+                current is None
+                or subscription_tiers.tier_rank(current["tier_id"]) >= subscription_tiers.tier_rank(tier_id)
+            ):
+                conn.rollback()
+                logger.error("Оплаченная смена тарифа требует сверки: charge_id=%s", telegram_charge_id)
+                return False
+            conn.execute(
+                "UPDATE subscriptions SET tier_id = ?, tier_name = ? WHERE telegram_id = ?",
+                (tier_id, tier["name"], telegram_id),
+            )
+        else:
+            _activate_subscription(conn, telegram_id, None, tier_id)
+        conn.execute("UPDATE subscriptions SET revision = revision + 1 WHERE telegram_id = ?", (telegram_id,))
+        conn.execute(
+            """
+            INSERT INTO payment_oath_events (
+                payment_id, telegram_id, tier_id, is_upgrade, subscription_id, revision,
+                starts_at, expires_at, occurred_at
+            )
+            SELECT ?, telegram_id, tier_id, ?, COALESCE(NULLIF(subscription_id, ''), ?), revision,
+                   started_at, expires_at, ?
+            FROM subscriptions WHERE telegram_id = ?
+            """,
+            (telegram_charge_id, invoice["is_upgrade"], f"sub-{telegram_id}", _now().isoformat(), telegram_id),
+        )
+        conn.execute("DELETE FROM legacy_telegram_payments WHERE telegram_charge_id = ?", (telegram_charge_id,))
+        return True
+
+
+def get_payment_oath_events() -> list[dict]:
+    with _connect() as conn:
+        rows = conn.execute("SELECT * FROM payment_oath_events ORDER BY rowid LIMIT 100").fetchall()
+    return [dict(row) for row in rows]
+
+
+def remove_payment_oath_event(payment_id: str) -> None:
+    with _connect() as conn:
+        conn.execute("DELETE FROM payment_oath_events WHERE payment_id = ?", (payment_id,))
 
 
 def get_active_tier_id(telegram_id: int) -> int | None:
@@ -260,41 +422,29 @@ def get_active_tier_id(telegram_id: int) -> int | None:
     return sub["tier_id"] if sub else None
 
 
-def extend_subscription(telegram_id: int, extra_days: int) -> str | None:
-    """
-    Продлевает подписку на extra_days дней от текущей даты окончания.
-    Используется для реферальных бонусов (ТЗ по подпискам, п. 3.4:
-    +1/+3/+6 месяцев за 1/3/6 приглашённых) — см. referrals_db.mark_converted
-    и webhooks.py, _handle_referral_conversion.
-
-    Если у пользователя нет активной подписки — ничего не делает и
-    возвращает None (бонус на продление можно получить, только уже
-    имея подписку; сам факт достижения ступени всё равно фиксируется
-    в referrals_db независимо от этого).
-
-    Возвращает новую дату окончания (ISO-строка) при успехе, иначе None.
-    """
-    if not has_active_subscription(telegram_id):
-        logger.warning(
-            "Попытка продлить подписку telegram_id=%s на %s дней, но активной подписки нет — пропущено",
-            telegram_id, extra_days,
-        )
-        return None
-
-    sub = get_subscription(telegram_id)
-    current_expires = datetime.fromisoformat(sub["expires_at"])
-    new_expires = current_expires + timedelta(days=extra_days)
-
+def extend_subscription(telegram_id: int, extra_days: int) -> dict | None:
+    """Продлевает активную подписку и возвращает её состояние для синхронизации."""
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM subscriptions WHERE telegram_id = ? AND status = 'active'",
+            (telegram_id,),
+        ).fetchone()
+        if not _subscription_is_active(row):
+            return None
+        sub = dict(row)
+        current_expires = datetime.fromisoformat(sub["expires_at"])
+        sub["expires_at"] = (current_expires + timedelta(days=extra_days)).isoformat()
+        sub["revision"] += 1
         conn.execute(
-            "UPDATE subscriptions SET expires_at = ? WHERE telegram_id = ?",
-            (new_expires.isoformat(), telegram_id),
+            "UPDATE subscriptions SET expires_at = ?, revision = ? WHERE telegram_id = ?",
+            (sub["expires_at"], sub["revision"], telegram_id),
         )
     logger.info(
         "Подписка продлена: telegram_id=%s +%s дней, новая дата окончания %s",
-        telegram_id, extra_days, new_expires.isoformat(),
+        telegram_id, extra_days, sub["expires_at"],
     )
-    return new_expires.isoformat()
+    return sub
 
 
 def is_frozen(telegram_id: int) -> bool:
@@ -305,38 +455,12 @@ def is_frozen(telegram_id: int) -> bool:
     return datetime.fromisoformat(sub["frozen_until"]) > _now()
 
 
-def get_freeze_status(telegram_id: int) -> dict | None:
-    """Если подписка сейчас заморожена — {"frozen_until": iso}, иначе None."""
-    if not is_frozen(telegram_id):
-        return None
-    sub = get_subscription(telegram_id)
-    return {"frozen_until": sub["frozen_until"]}
-
-
 def freeze_subscription(telegram_id: int, days: int) -> dict:
-    """
-    Замораживает подписку на `days` дней (максимум MAX_FREEZE_DAYS — из
-    ТЗ по подпискам, п. 3.5: "заморозка до 30 дней при травме, отпуске —
-    контент сохраняется, доступ приостанавливается").
-
-    На время заморозки has_active_subscription() возвращает False (доступ
-    правда приостановлен), но дата окончания подписки СДВИГАЕТСЯ на то же
-    число дней вперёд — оплаченное время не теряется, просто откладывается.
-    Разморозка происходит автоматически, как только проходит frozen_until —
-    отдельного действия/крона не требуется, has_active_subscription сам
-    сравнивает с текущим временем при каждой проверке.
-
-    Возвращает:
-        {"ok": True, "frozen_until": iso, "new_expires_at": iso}
-        {"ok": False, "reason": "invalid_days" | "no_subscription" | "already_frozen"}
-    """
+    """Приостанавливает доступ на срок до MAX_FREEZE_DAYS и сдвигает дату окончания на столько же дней."""
     if not (1 <= days <= MAX_FREEZE_DAYS):
         return {"ok": False, "reason": "invalid_days"}
 
-    # Проверяем заморозку РАНЬШЕ активности подписки: во время заморозки
-    # has_active_subscription() и так возвращает False (доступ приостановлен
-    # по задумке) — если проверить в обратном порядке, "уже заморожена"
-    # никогда не отличить от "подписки вообще нет".
+    # Сначала проверяем заморозку: has_active_subscription() не считает такую подписку активной.
     if is_frozen(telegram_id):
         return {"ok": False, "reason": "already_frozen"}
 
@@ -362,18 +486,7 @@ def freeze_subscription(telegram_id: int, days: int) -> dict:
 
 
 def get_access_mismatches() -> list[dict]:
-    """
-    Сверка "что должно быть" (has_active_subscription — уже учитывает и
-    срок, и заморозку) с тем, что реально записано в access_granted.
-    Используется фоновой задачей (см. order_access.reconcile_access),
-    которая по этому списку либо выдаёт доступ в канал/чат, либо
-    забирает — единая точка правды для активации, окончания срока
-    И заморозки/разморозки, не три разных места в коде.
-
-    Возвращает [{"telegram_id", "should_have_access", "currently_granted"}, ...]
-    только для тех, где есть расхождение (иначе список был бы на весь
-    список подписчиков без всякой пользы).
-    """
+    """Находит пользователей, у которых право доступа расходится с отметкой в базе."""
     with _connect() as conn:
         rows = conn.execute(
             "SELECT telegram_id, access_granted FROM subscriptions WHERE status = 'active'"
@@ -394,7 +507,7 @@ def get_access_mismatches() -> list[dict]:
 
 
 def set_access_granted(telegram_id: int, granted: bool) -> None:
-    """Фиксирует факт выдачи/отзыва доступа в канал/чат — вызывать после реального действия в Telegram."""
+    """Сохраняет результат выдачи или отзыва доступа в Telegram."""
     with _connect() as conn:
         conn.execute(
             "UPDATE subscriptions SET access_granted = ? WHERE telegram_id = ?",
@@ -403,14 +516,7 @@ def set_access_granted(telegram_id: int, granted: bool) -> None:
 
 
 def change_tier(telegram_id: int, new_tier_id: int, new_tier_name: str) -> None:
-    """
-    Меняет уровень членства БЕЗ сброса даты окончания — в отличие от
-    activate_subscription (которая всегда ставит started_at/expires_at
-    заново, как для новой подписки). Смена тарифа — это апгрейд/даунгрейд
-    в рамках УЖЕ ОПЛАЧЕННОГО периода, дата окончания остаётся прежней,
-    меняется только сам уровень (и, соответственно, привилегии/скидка
-    на паки на оставшийся срок).
-    """
+    """Меняет уровень членства, сохраняя срок."""
     with _connect() as conn:
         conn.execute(
             "UPDATE subscriptions SET tier_id = ?, tier_name = ? WHERE telegram_id = ?",
@@ -420,13 +526,7 @@ def change_tier(telegram_id: int, new_tier_id: int, new_tier_name: str) -> None:
 
 
 def count_active_members() -> int:
-    """
-    Сколько сейчас платящих участников сообщества — для /stats. Считает
-    ВСЕХ, у кого статус 'active' и срок не истёк, ВКЛЮЧАЯ тех, кто сейчас
-    на паузе (заморожен) — это бизнес-метрика "сколько людей нам платят",
-    а не has_active_subscription (та про доступ прямо сейчас, поэтому
-    для заморозки специально возвращает False — разные задачи, разная логика).
-    """
+    """Считает действующие подписки для /stats, включая замороженные."""
     with _connect() as conn:
         rows = conn.execute("SELECT expires_at FROM subscriptions WHERE status = 'active'").fetchall()
     now = _now()
@@ -434,18 +534,7 @@ def count_active_members() -> int:
 
 
 def bump_revision(telegram_id: int) -> int:
-    """
-    Атомарно увеличивает revision этой присяги на 1 и возвращает новое
-    значение — вызывать РОВНО ОДИН РАЗ перед тем, как собрать и отправить
-    очередное событие в oath_sync.py (revision должна строго расти,
-    иначе сайт Фёдора отклонит событие с HTTP 409 — см. документацию,
-    п. 8 "Идемпотентность и порядок событий").
-
-    UPDATE ... RETURNING — атомарная операция на уровне SQLite, поэтому
-    даже если два события для одного telegram_id почему-то собираются
-    "одновременно" (два потока/процесса), гонки за один и тот же номер
-    revision не будет — каждый вызов получит свой уникальный следующий номер.
-    """
+    """Атомарно увеличивает revision перед отправкой события на сайт."""
     with _connect() as conn:
         row = conn.execute(
             "UPDATE subscriptions SET revision = revision + 1 WHERE telegram_id = ? RETURNING revision",
@@ -455,14 +544,7 @@ def bump_revision(telegram_id: int) -> int:
 
 
 def set_freeze_dates(telegram_id: int, frozen_from: str | None, frozen_until: str | None) -> None:
-    """
-    Отдельная запись пары frozen_from/frozen_until — используется
-    oath_sync.py, чтобы собрать событие synchronization с актуальными
-    датами заморозки. freeze_subscription() уже пишет frozen_until сама
-    (см. выше) — эта функция дополнительно проставляет frozen_from
-    (которого раньше не было в схеме) и умеет сбрасывать оба поля в
-    null при снятии заморозки.
-    """
+    """Записывает или сбрасывает frozen_from и frozen_until."""
     with _connect() as conn:
         conn.execute(
             "UPDATE subscriptions SET frozen_from = ?, frozen_until = ? WHERE telegram_id = ?",
@@ -471,16 +553,7 @@ def set_freeze_dates(telegram_id: int, frozen_from: str | None, frozen_until: st
 
 
 def get_expired_freezes() -> list[dict]:
-    """
-    Присяги, у которых frozen_until уже в прошлом, но мы ЕЩЁ НЕ сообщили
-    об этом сайту (frozen_from/frozen_until у нас в базе всё ещё
-    заполнены, не сброшены). По документации сайта состояние 'frozen'
-    вычисляется у него по датам автоматически (не нужно отдельное
-    событие для 'разморозки' как таковой) — НО чтобы прибрать за собой
-    ЛОКАЛЬНО (не тащить старые даты заморозки вечно) и на всякий случай
-    явно уведомить сайт о снятии, используется эта функция в фоновой
-    сверке (см. run.py, start_unfreeze_detection).
-    """
+    """Возвращает подписки с истёкшей заморозкой, даты которой ещё не сброшены."""
     with _connect() as conn:
         rows = conn.execute(
             "SELECT * FROM subscriptions WHERE frozen_until IS NOT NULL"

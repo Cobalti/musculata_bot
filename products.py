@@ -8,10 +8,7 @@ with open(_PRODUCTS_PATH, "r", encoding="utf-8") as f:
 
 PRODUCTS_BY_ID = {p["id"]: p for p in PRODUCTS}
 
-# Список категорий — фиксированный порядок, вычисляется один раз при
-# старте. Используется индекс категории в callback_data (а не сама строка),
-# чтобы не упираться в лимит длины callback_data у Telegram (64 байта)
-# на категориях с длинными названиями.
+# Порядок категорий вычисляется при загрузке каталога.
 CATEGORIES = sorted({p["category"] for p in PRODUCTS})
 
 PAGE_SIZE = 5

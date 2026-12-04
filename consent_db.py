@@ -1,25 +1,4 @@
-"""
-consent_db.py — согласие пользователя на обработку персональных данных.
-
-Раньше жило только в памяти процесса (state.py, множество _consent_given)
-и обнулялось при каждом перезапуске бота — пользователю приходилось
-заново нажимать "Принимаю". Теперь, когда бот стоит на постоянном
-сервере, согласие хранится в SQLite и переживает перезапуски.
-
-Также поддерживает ОТЗЫВ согласия (раздел Настройки): если пользователь
-отзывает согласие, бот должен полностью перестать отвечать ему на любые
-действия, кроме повторного прохождения /start и нажатия "Принимаю" —
-это уже обеспечивает errors.safe_handler(require_consent=True), который
-теперь проверяет именно эту базу, а не state.py.
-
-СХЕМА:
-    consent (
-        telegram_id  -- PK
-        status       -- 'accepted' / 'revoked'
-        accepted_at  -- когда впервые принял (или принял повторно после отзыва)
-        revoked_at   -- когда в последний раз отозвал (NULL, если не отзывал)
-    )
-"""
+"""Согласие на обработку персональных данных и его отзыв хранятся в SQLite."""
 
 import sqlite3
 import os
@@ -29,7 +8,7 @@ from contextlib import contextmanager
 
 logger = logging.getLogger("consent_db")
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "consent.db")
+DB_PATH = os.path.join(os.environ.get("MUSCULATA_DATA_DIR", os.path.dirname(__file__)), "consent.db")
 
 
 def _init_db():
@@ -48,13 +27,7 @@ def _init_db():
 
 @contextmanager
 def _connect():
-    # timeout=10 + WAL + busy_timeout — защита от "database is locked" при
-    # конкурентном доступе. Особенно важно, если на сервере на короткое
-    # время оказываются запущены ДВА инстанса бота одновременно (например,
-    # во время рестарта хостингом) — без этого одновременная запись из
-    # двух процессов может уронить чтение/запись с ошибкой, и пользователь
-    # получит тишину вместо ответа (см. errors.py — раньше такая ошибка
-    # вообще не долетала до юзера).
+    # WAL и busy_timeout снижают риск ошибки при конкурентной записи.
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=10000")
@@ -71,7 +44,7 @@ def _now() -> str:
 
 
 def has_consent(telegram_id: int) -> bool:
-    """Главная проверка — используется в errors.safe_handler на каждый запрос."""
+    """Проверяет, действует ли согласие пользователя."""
     with _connect() as conn:
         row = conn.execute(
             "SELECT status FROM consent WHERE telegram_id = ?", (telegram_id,)
@@ -80,7 +53,7 @@ def has_consent(telegram_id: int) -> bool:
 
 
 def give_consent(telegram_id: int) -> None:
-    """Вызывается при нажатии 'Принимаю' — как при первом согласии, так и повторно после отзыва."""
+    """Сохраняет новое или повторное согласие."""
     with _connect() as conn:
         conn.execute(
             """
@@ -96,7 +69,7 @@ def give_consent(telegram_id: int) -> None:
 
 
 def revoke_consent(telegram_id: int) -> None:
-    """Вызывается из Настроек — 'Отозвать согласие'. После этого бот блокирует пользователя."""
+    """Отмечает отзыв согласия."""
     with _connect() as conn:
         conn.execute(
             """
@@ -109,7 +82,7 @@ def revoke_consent(telegram_id: int) -> None:
 
 
 def count_users() -> int:
-    """Сколько всего людей когда-либо дали согласие на ОПД — для /stats."""
+    """Считает пользователей, когда-либо давших согласие, для /stats."""
     with _connect() as conn:
         row = conn.execute("SELECT COUNT(*) AS c FROM consent").fetchone()
     return row["c"]

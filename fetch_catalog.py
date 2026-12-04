@@ -1,38 +1,13 @@
 """
-fetch_catalog.py — скачивает ПОЛНЫЙ каталог товаров с сайта Фёдора
-и раскладывает по трём категориям через поле "role":
-    role: null  -> обычный товар (в т.ч. развёрнутые варианты)
-    role: "pack" -> Военный Сундук (пак)
-    role: "tier" -> уровень членства в Сообществе
+Выгружает каталог mashinabodystore.ru. Для запуска нужен доступ к сайту и X_BOT_TOKEN в .env.
 
-ЗАПУСКАТЬ НА СЕРВЕРЕ (там есть доступ в интернет к mashinabodystore.ru,
-в песочнице разработки — нет, egress туда запрещён).
-
-Использование:
     cd /opt/musculata_bot
     source venv/bin/activate
     python3 fetch_catalog.py
 
-Читает X_BOT_TOKEN из .env (через тот же механизм, что и сам бот).
-Пишет три файла в текущую директорию:
-    real_products.json  -- обычные товары, ГОТОВЫ к копированию
-                            в products.json как есть
-    real_packs.json      -- сырые данные о паках (role=pack) — нужно
-                            руками свести с packs.py (там ещё и состав,
-                            теглайны и т.д., не только id/цена)
-    real_tiers.json       -- сырые данные об уровнях членства (role=tier) —
-                            НЕ подключаем в код, пока не пройдёт созвон
-                            с Фёдором по членству; просто сохраняем для
-                            справки на будущее
-
-ВАЖНО — ОТКРЫТЫЙ ВОПРОС К ФЁДОРУ:
-В ответе API нет поля "категория" вообще. Наш каталог в боте построен
-на категориях (Протеин, Креатин, Витамины и т.д.) — без этого поля
-разложить 1714 товаров по смыслу автоматически невозможно. Пока этот
-скрипт кладёт вообще ВСЕ обычные товары в одну категорию "Все товары" —
-рабочий, но временный вариант. Нужно спросить Фёдора, можно ли получить
-категории (либо отдельным полем в этом же эндпоинте, либо отдельным
-запросом на список категорий WooCommerce).
+real_products.json содержит товары, real_packs.json содержит сундуки,
+real_tiers.json содержит уровни членства. API не передаёт категории.
+Обычные товары попадают в раздел «Все товары».
 """
 
 import json
@@ -51,7 +26,7 @@ PRODUCTS_ENDPOINT = os.environ.get(
 )
 
 if not X_BOT_TOKEN:
-    print("❌ X_BOT_TOKEN не задан в .env — нечем авторизоваться, прерываю.")
+    print("❌ В .env не задан X_BOT_TOKEN. Выгрузка остановлена.")
     sys.exit(1)
 
 
@@ -70,7 +45,7 @@ def fetch_all_pages() -> list[dict]:
         data = resp.json()
         all_items.extend(data["items"])
         total_pages = data.get("total_pages", 1)
-        print(f"  Страница {page}/{total_pages} — получено {len(data['items'])} позиций")
+        print(f"  Страница {page}/{total_pages}: получено {len(data['items'])} позиций")
         if page >= total_pages:
             break
         page += 1
@@ -78,12 +53,7 @@ def fetch_all_pages() -> list[dict]:
 
 
 def expand_product(item: dict) -> list[dict]:
-    """
-    Разворачивает вариативный товар (type="variable") в отдельные позиции
-    по вариантам (у каждого свой ID, своя цена, имя уже включает вариант
-    прямо в строке — например "Pump-3G 375г - Fruit burst"). Простые
-    товары возвращает как один элемент списка.
-    """
+    """Разворачивает варианты товара в отдельные позиции каталога."""
     if item.get("variations"):
         return [
             {"id": v["id"], "name": v["name"], "price": v["price"], "stock_status": v["stock_status"],
@@ -117,8 +87,7 @@ def main():
                     "id": expanded["id"],
                     "name": expanded["name"],
                     "price": int(float(expanded["price"])),
-                    # ЖДЁМ ОТ ФЁДОРА: реальных категорий в API нет — пока
-                    # всё в одну кучу, см. предупреждение в шапке файла.
+                    # API не передаёт категории.
                     "category": "Все товары",
                 })
 
@@ -132,9 +101,9 @@ def main():
         json.dump(tiers, f, ensure_ascii=False, indent=2)
 
     print("\n✅ Готово:")
-    print(f"   real_products.json — {len(products)} товаров (в наличии, доступны к заказу)")
-    print(f"   real_packs.json    — {len(packs)} паков")
-    print(f"   real_tiers.json    — {len(tiers)} уровней членства (пока не подключаем в код)")
+    print(f"   real_products.json: товаров в наличии {len(products)}")
+    print(f"   real_packs.json: сундуков {len(packs)}")
+    print(f"   real_tiers.json: уровней членства {len(tiers)}")
     print("\nПаки, которые нашлись:")
     for p in packs:
         print(f"   id={p['id']} | {p['name']} | {p['price']} ₽")

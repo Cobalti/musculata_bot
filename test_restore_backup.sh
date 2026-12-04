@@ -1,37 +1,27 @@
 #!/bin/bash
-# test_restore_backup.sh — проверяет, что последний бэкап РЕАЛЬНО
-# восстанавливается, а не просто существует как файл.
+# Распаковывает указанный архив или последний из каталога резервных копий.
+# Проверяет целостность шести SQLite-баз и наличие ключевых таблиц.
+# На новом сервере архивы создаёт deploy/backup.sh.
 #
-# Мы никогда не проверяли, что архивы, которые каждую ночь кладёт
-# /opt/backup-musculata.sh, действительно можно развернуть обратно —
-# бэкап, который нельзя восстановить, ничем не лучше отсутствия бэкапа.
-#
-# Что делает:
-#   1. Берёт САМЫЙ СВЕЖИЙ архив из /opt/backups
-#   2. Разворачивает его во временную папку (НЕ трогает боевые файлы)
-#   3. Открывает каждую из 4 баз через sqlite3 и проверяет, что она
-#      реально читается (PRAGMA integrity_check) и в ней есть ожидаемые
-#      таблицы — то есть это не битый/пустой файл
-#   4. Показывает количество строк в ключевых таблицах — чтобы глазами
-#      можно было сверить, что данные похожи на правду (не 0 заказов
-#      в базе, где заказы точно должны быть)
-#   5. Убирает за собой временную папку
-#
-# Использование:
+# Запуск:
 #   chmod +x test_restore_backup.sh
 #   ./test_restore_backup.sh
 
 set -e
 
-BACKUP_DIR="/opt/backups"
+BACKUP_DIR="${BACKUP_DIR:-${MUSCULATA_DATA_DIR:-/var/lib/musculata}/backups}"
+umask 077
 TMP_DIR=$(mktemp -d)
+trap 'rm -rf -- "$TMP_DIR"' EXIT
 
-echo "=== Ищу самый свежий бэкап в $BACKUP_DIR ==="
-LATEST=$(ls -t "$BACKUP_DIR"/musculata-db-*.tar.gz 2>/dev/null | head -1)
-
+LATEST=${1:-}
 if [ -z "$LATEST" ]; then
-    echo "❌ Ни одного бэкапа не найдено в $BACKUP_DIR — проверь cron и backup-musculata.sh"
-    rm -rf "$TMP_DIR"
+    echo "=== Ищу самый свежий бэкап в $BACKUP_DIR ==="
+    LATEST=$(ls -t -- "$BACKUP_DIR"/musculata-db-*.tar.gz 2>/dev/null | head -1)
+fi
+
+if [ ! -f "$LATEST" ]; then
+    echo "❌ Архив не найден: ${LATEST:-$BACKUP_DIR}"
     exit 1
 fi
 
@@ -45,7 +35,7 @@ echo
 
 FAILED=0
 
-for db in orders.db subscriptions.db referrals.db consent.db; do
+for db in orders.db subscriptions.db referrals.db consent.db pack4.db oath_events.db; do
     DB_PATH="$TMP_DIR/$db"
     echo "--- $db ---"
 
@@ -64,7 +54,7 @@ for db in orders.db subscriptions.db referrals.db consent.db; do
     fi
     echo "  ✅ Файл цел (integrity_check: ok)"
 
-    # Список таблиц — просто чтобы убедиться, что там не пустая оболочка
+    # Проверяем, что в базе есть таблицы.
     TABLES=$(sqlite3 "$DB_PATH" ".tables" 2>&1)
     if [ -z "$TABLES" ]; then
         echo "  ❌ В базе вообще нет таблиц"
@@ -73,24 +63,29 @@ for db in orders.db subscriptions.db referrals.db consent.db; do
     fi
     echo "  Таблицы: $TABLES"
 
-    # Считаем строки в главной таблице каждой базы — для общей картины
+    # Проверяем ключевые таблицы и выводим число строк.
     case "$db" in
         orders.db)        MAIN_TABLE="orders" ;;
         subscriptions.db)  MAIN_TABLE="subscriptions" ;;
         referrals.db)       MAIN_TABLE="referrals" ;;
         consent.db)          MAIN_TABLE="consent" ;;
+        pack4.db)          MAIN_TABLE="pack4_composition pack4_claims" ;;
+        oath_events.db)    MAIN_TABLE="oath_events" ;;
     esac
-    COUNT=$(sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM $MAIN_TABLE;" 2>&1 || echo "?")
-    echo "  Строк в $MAIN_TABLE: $COUNT"
+    for table in $MAIN_TABLE; do
+        if COUNT=$(sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM $table;" 2>&1); then
+            echo "  Строк в $table: $COUNT"
+        else
+            echo "  ❌ Не удалось прочитать $table: $COUNT"
+            FAILED=1
+        fi
+    done
     echo
 done
 
-echo "=== Убираю временную папку ==="
-rm -rf "$TMP_DIR"
-
 if [ "$FAILED" -eq 1 ]; then
-    echo "❌ ЕСТЬ ПРОБЛЕМЫ — см. выше, бэкап нельзя считать надёжным как есть"
+    echo "❌ Проверка архива не прошла. Причины указаны выше."
     exit 1
 else
-    echo "✅ Все 4 базы в последнем бэкапе целы и реально восстанавливаются"
+    echo "✅ Все 6 баз из архива прошли проверку."
 fi

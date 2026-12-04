@@ -1,37 +1,15 @@
-"""
-oath_sync.py — отправка событий синхронизации присяги на сайт Фёдора,
-по документации (subscription_doc.pdf), эндпоинт /oath-events.
-
-Бот — единственный источник правды по срокам присяги. Каждый раз, когда
-что-то меняется (активация, продление, смена уровня, заморозка/
-разморозка, отзыв) — отправляем сайту событие, он хранит копию дат и
-сам вычисляет по ним, применять ли скидку/бесплатную доставку.
-
-ИСПОЛЬЗОВАНИЕ (из main.py, subscriptions_db.py):
-    oath_sync.send_activated(telegram_id, tier_id, payment_id=...)
-    oath_sync.send_level_changed(telegram_id, new_tier_id)
-    oath_sync.send_freeze(telegram_id, frozen_from, frozen_until)
-    oath_sync.send_unfreeze(telegram_id)
-
-Каждая из этих функций:
-    1. Собирает JSON строго по формату документации
-    2. Кладёт в очередь (oath_events_db.enqueue) — переживает рестарт
-    3. Сразу же пробует отправить один раз (для скорости — большинство
-       запросов пройдут с первого раза, очередь и фоновый процесс
-       нужны только на случай сбоя)
-
-Реальную повторную отправку из очереди делает process_due_events() —
-вызывается периодически из run.py.
-"""
+"""Синхронизация сроков и уровня присяги с сайтом через /oath-events. Фоновые повторы отправляют то же событие из очереди."""
 
 import logging
 import os
 import uuid
 from datetime import datetime, timezone
+from hashlib import sha256
 
 import requests
 
 import oath_events_db
+import subscriptions_db
 
 logger = logging.getLogger("oath_sync")
 
@@ -51,45 +29,27 @@ LEVEL_CODE_BY_TIER_ID = {
 
 
 def _new_event_id(prefix: str) -> str:
-    """
-    Уникальный event_id — допустимы латинские буквы, цифры, . _ : -
-    (см. документацию, п.3). uuid4().hex даёт только [0-9a-f], этого достаточно.
-    """
+    """Создаёт ID события с заданным префиксом."""
     return f"evt-{prefix}-{uuid.uuid4().hex[:20]}"
 
 
 def _level_code(tier_id: int) -> str | None:
     code = LEVEL_CODE_BY_TIER_ID.get(tier_id)
     if not code:
-        logger.error("Неизвестный tier_id=%s — нет соответствия level_code для сайта", tier_id)
+        logger.error("Для tier_id=%s не задан level_code сайта", tier_id)
     return code
 
 
 def _post_event(event_id: str, telegram_id: int, payload: dict) -> None:
-    """
-    Кладёт событие в очередь и сразу пробует отправить один раз. Если
-    получилось — сразу помечаем sent/ignored. Если нет — запись остаётся
-    в очереди со статусом pending, фоновый процесс (process_due_events)
-    подхватит её позже по расписанию 60/300/900 сек.
-    """
+    """Сохраняет событие в очереди и пробует отправить его."""
     oath_events_db.enqueue(event_id, telegram_id, payload)
     _attempt_send(event_id, payload)
 
 
 def _attempt_send(event_id: str, payload: dict) -> bool:
-    """
-    Одна попытка реальной отправки. Возвращает True при успехе
-    (processed/duplicate — оба считаем успехом, событие дошло, дальше
-    повторять не нужно) или False при неудаче (сеть, 5xx — запланирует
-    повтор через oath_events_db.record_failure).
-
-    ВАЖНО: 4xx-ошибки (400/401/409/413/422) НЕ повторяем автоматически —
-    документация прямо говорит, что они означают проблему в данных или
-    секрете, повторный точно такой же запрос ничего не изменит без
-    вмешательства человека. Такие события сразу уходят в failed.
-    """
+    """Отправляет событие. После сетевого сбоя или HTTP 5xx очередь повторит попытку. HTTP 4xx требует проверки."""
     if not X_BOT_TOKEN:
-        logger.error("X_BOT_TOKEN не задан — событие %s не отправлено, останется в очереди", event_id)
+        logger.error("Событие %s осталось в очереди: не задан X_BOT_TOKEN", event_id)
         oath_events_db.record_failure(event_id, "X_BOT_TOKEN не настроен")
         return False
 
@@ -105,28 +65,30 @@ def _attempt_send(event_id: str, payload: dict) -> bool:
         return False
 
     if response.status_code >= 500:
-        logger.warning("Сайт вернул %s для события %s — повторим позже", response.status_code, event_id)
-        oath_events_db.record_failure(event_id, f"HTTP {response.status_code}: {response.text[:200]}")
+        logger.warning("Сайт вернул %s для события %s. Повторим отправку позже", response.status_code, event_id)
+        oath_events_db.record_failure(event_id, f"HTTP {response.status_code}")
         return False
 
     if response.status_code >= 400:
-        # 4xx — данные/секрет некорректны, повторять точно такой же запрос
-        # бессмысленно. Логируем громко — это повод посмотреть руками.
+        # Ошибки 4xx требуют проверки данных или секрета.
         logger.error(
-            "Сайт отклонил событие %s с HTTP %s (данные или секрет некорректны, "
-            "повтор не поможет — нужно смотреть руками): %s",
-            event_id, response.status_code, response.text[:300],
+            "Сайт отклонил событие %s с HTTP %s. Проверьте данные и секрет.",
+            event_id, response.status_code,
         )
-        oath_events_db.record_failure(event_id, f"HTTP {response.status_code} (не повторяем): {response.text[:200]}")
-        # Форсируем как окончательно проваленное, а не ждём 3 попытки —
-        # 4xx не станет лучше от повтора.
+        oath_events_db.record_failure(event_id, f"HTTP {response.status_code} (не повторяем)")
+        # Помечаем событие как failed без повторной отправки.
         with oath_events_db._connect() as conn:
-            conn.execute("UPDATE oath_events SET status = 'failed' WHERE event_id = ?", (event_id,))
+            conn.execute(
+                "UPDATE oath_events SET status = 'failed' WHERE event_id = ? AND status = 'pending'",
+                (event_id,),
+            )
         return False
 
     try:
         data = response.json()
     except ValueError:
+        data = None
+    if not isinstance(data, dict):
         logger.error("Сайт вернул невалидный JSON для события %s", event_id)
         oath_events_db.record_failure(event_id, "невалидный JSON в ответе")
         return False
@@ -142,7 +104,7 @@ def _attempt_send(event_id: str, payload: dict) -> bool:
         return True
     elif processing_status == "ignored":
         oath_events_db.mark_ignored(event_id)
-        logger.info("Событие %s проигнорировано сайтом (устаревшая revision) — это нормально", event_id)
+        logger.info("Сайт пропустил событие %s из-за устаревшей revision", event_id)
         return True
     else:
         logger.warning("Событие %s: сайт вернул неожиданный processing_status=%r", event_id, processing_status)
@@ -151,7 +113,33 @@ def _attempt_send(event_id: str, payload: dict) -> bool:
 
 
 def process_due_events() -> None:
-    """Досылает всё, что накопилось в очереди и уже пора повторить — вызывать периодически из run.py."""
+    """Переносит оплаченные подписки в очередь и отправляет события по расписанию."""
+    for payment in subscriptions_db.get_payment_oath_events():
+        level_code = _level_code(payment["tier_id"])
+        if not level_code:
+            continue
+        payment_id = payment["payment_id"]
+        event_id = "evt-payment-" + sha256(payment_id.encode()).hexdigest()[:32]
+        event = {
+            "schema_version": 1,
+            "event_id": event_id,
+            "event_type": "subscription.level_changed" if payment["is_upgrade"] else "subscription.activated",
+            "occurred_at": payment["occurred_at"],
+            "revision": payment["revision"],
+            "telegram_id": payment["telegram_id"],
+            "subscription_id": payment["subscription_id"],
+            "level_code": level_code,
+            "status": "active",
+            "starts_at": payment["starts_at"],
+            "expires_at": payment["expires_at"],
+            "payment_id": payment_id,
+            "frozen_from": None,
+            "frozen_until": None,
+        }
+        oath_events_db.enqueue(event_id, payment["telegram_id"], event)
+        # Повторный перенос после сбоя сохранит ту же запись в очереди.
+        subscriptions_db.remove_payment_oath_event(payment_id)
+
     due = oath_events_db.get_due_events()
     if not due:
         return
@@ -160,15 +148,11 @@ def process_due_events() -> None:
         _attempt_send(event["event_id"], event["payload"])
 
 
-# ---------- Функции для конкретных событий — вызывать из main.py/subscriptions_db.py ----------
+# ---------- События присяги ----------
 
 def send_renewed(telegram_id: int, tier_id: int, subscription_id: str, revision: int,
                   starts_at: str, expires_at: str, payment_id: str | None = None) -> None:
-    """
-    Продление УЖЕ активной присяги без смены уровня — например, реферальный
-    бонус +N месяцев (см. main.py, _notify_referral_conversion,
-    subscriptions_db.extend_subscription) или будущее ручное продление.
-    """
+    """Отправляет новый срок присяги, например после реферальной награды."""
     level_code = _level_code(tier_id)
     if not level_code:
         return
@@ -191,64 +175,10 @@ def send_renewed(telegram_id: int, tier_id: int, subscription_id: str, revision:
     _post_event(payload["event_id"], telegram_id, payload)
 
 
-def send_activated(telegram_id: int, tier_id: int, subscription_id: str, revision: int,
-                    starts_at: str, expires_at: str, payment_id: str | None = None) -> None:
-    """Первая успешная оплата присяги."""
-    level_code = _level_code(tier_id)
-    if not level_code:
-        return
-    payload = {
-        "schema_version": 1,
-        "event_id": _new_event_id("activated"),
-        "event_type": "subscription.activated",
-        "occurred_at": datetime.now(timezone.utc).isoformat(),
-        "revision": revision,
-        "telegram_id": telegram_id,
-        "subscription_id": subscription_id,
-        "level_code": level_code,
-        "status": "active",
-        "starts_at": starts_at,
-        "expires_at": expires_at,
-        "payment_id": payment_id,
-        "frozen_from": None,
-        "frozen_until": None,
-    }
-    _post_event(payload["event_id"], telegram_id, payload)
-
-
-def send_level_changed(telegram_id: int, new_tier_id: int, subscription_id: str, revision: int,
-                        starts_at: str, expires_at: str, payment_id: str | None = None) -> None:
-    """Смена уровня (апгрейд) в рамках уже активной присяги."""
-    level_code = _level_code(new_tier_id)
-    if not level_code:
-        return
-    payload = {
-        "schema_version": 1,
-        "event_id": _new_event_id("levelchanged"),
-        "event_type": "subscription.level_changed",
-        "occurred_at": datetime.now(timezone.utc).isoformat(),
-        "revision": revision,
-        "telegram_id": telegram_id,
-        "subscription_id": subscription_id,
-        "level_code": level_code,
-        "status": "active",
-        "starts_at": starts_at,
-        "expires_at": expires_at,
-        "payment_id": payment_id,
-        "frozen_from": None,
-        "frozen_until": None,
-    }
-    _post_event(payload["event_id"], telegram_id, payload)
-
-
 def send_freeze_update(telegram_id: int, tier_id: int, subscription_id: str, revision: int,
                         starts_at: str, expires_at: str,
                         frozen_from: str | None, frozen_until: str | None) -> None:
-    """
-    Заморозка ИЛИ снятие заморозки — оба через subscription.updated
-    (см. документацию, п.5). Чтобы снять заморозку — вызвать с
-    frozen_from=None, frozen_until=None.
-    """
+    """Отправляет subscription.updated при заморозке и её снятии. Для снятия обе даты передаются как None."""
     level_code = _level_code(tier_id)
     if not level_code:
         return

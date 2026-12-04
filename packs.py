@@ -1,53 +1,14 @@
-"""
-packs.py — «Военные Сундуки»: готовые наборы товаров со скидкой 15%
-против розницы. Живут в КАТАЛОГЕ как обычные товары.
+"""Состав и расчёт цен «Военных Сундуков» в каталоге."""
 
-ВАЖНО: это ОБНОВЛЁННЫЕ версии трёх исходных паков, а НЕ дополнительные
-наборы. Заказчик переименовал и обновил состав:
-    Базовый     → Здоровье   (id 10001)
-    Продвинутый → Качалка    (id 10002)
-    Премиум     → Эксклюзив  (id 10003)
-Старые названия и старые составы (Trec/Scitec/Optimum whey-наборы)
-БОЛЬШЕ НЕ ДЕЙСТВУЮТ — их полностью заменяют данные ниже, взятые из
-Paki4.xlsx (серая таблица A1:U16: «1. здоровье/базовый», «2. качалка/
-продвинутый», «3. эксклюзивные товары»). Всего 3 пака, не 6.
-
-СВЯЗЬ С ЧЛЕНСТВОМ (Сообщество):
-Пак может купить кто угодно, членство НЕ требуется. Но участникам
-сообщества полагается дополнительная скидка на паки поверх базовой цены:
-5% (Оруженосец) / 10% (Рыцарь) / 15% (Военачальник) —
-см. subscription_tiers.pack_discount_for().
-
-Пак кладётся в корзину как одна позиция (виртуальный товар с id из
-диапазона PACK_ID_OFFSET), а не дробится на отдельные товары —
-у Фёдора на стороне это будет «набор/бандл» (он обсуждает эту схему).
-Часть товаров внутри паков может отсутствовать в products.json — это
-нормально, состав пака ведётся здесь и на стороне сайта.
-"""
-
-# Отдельный диапазон ID — исторически использовался и как id корзины,
-# сейчас просто уникальный идентификатор тарифа/пака.
 PACK_ID_OFFSET = 10000
 
-# Базовая скидка на все паки — 15%, одинаковая независимо от членства.
-# Скидка уровня членства (5/10/15%) СКЛАДЫВАЕТСЯ с этой базовой и
-# применяется одним разом от розничной суммы — см. pack_as_cart_item().
 BASE_DISCOUNT = 0.15
-
-# Решение от 13.08.26: "Паки +400р к стоимости все" — плоская надбавка
-# сверху, одинаковая для всех трёх паков и независимо от уровня скидки
-# членства (то есть скидка считается от розницы как обычно, а потом
-# сверху добавляются эти 400 ₽ — надбавка НЕ участвует в скидке).
+# Наценка добавляется после расчёта скидок от розничной суммы.
 PRICE_SURCHARGE = 400
 
 
 def _pack(pack_id: int, name: str, tagline: str, items: list[tuple[str, str, int]],
-           bundle_price: int, gift: str | None = None) -> dict:
-    """
-    Собирает пак с автоматическим расчётом розничной суммы и экономии.
-    gift — бонусный подарок к набору (например, таблетница, шейкер) —
-    не входит в расчёт розницы/экономии, чисто информационная строка.
-    """
+          gift: str | None = None) -> dict:
     retail_total = sum(price for _, _, price in items)
     return {
         "id": pack_id,
@@ -55,8 +16,6 @@ def _pack(pack_id: int, name: str, tagline: str, items: list[tuple[str, str, int
         "tagline": tagline,
         "items": [{"name": n, "brand": b, "price": p} for n, b, p in items],
         "retail_total": retail_total,
-        "bundle_price": bundle_price,
-        "savings": retail_total - bundle_price,
         "gift": gift,
     }
 
@@ -74,7 +33,6 @@ PACKS = [
             ("Nature Foods Zinc Picolinate 60 caps", "Nature Foods", 2200),
             ("Bounty Protein Powder", "Mars Inc.", 4199),
         ],
-        bundle_price=13561,
         gift="Таблетница в подарок (~500 ₽)",
     ),
     _pack(
@@ -89,7 +47,6 @@ PACKS = [
             ("Nature Foods Multi PM", "Nature Foods", 2890),
             ("NOW Foods Super Omega 3/3D", "NOW Foods", 3590),
         ],
-        bundle_price=22982,
         gift="Шейкер в подарок",
     ),
     _pack(
@@ -105,7 +62,6 @@ PACKS = [
             ("Trec Nutrition Vitargo Electro Energy 1050g", "Trec Nutrition", 5500),
             ("Nature Foods Libidobooster Men's Formula 60 caps", "Nature Foods", 2400),
         ],
-        bundle_price=25629,
     ),
 ]
 
@@ -121,18 +77,7 @@ def get_pack(pack_id: int) -> dict | None:
 
 
 def pack_as_cart_item(pack_id: int, tier_id: int | None = None) -> dict:
-    """
-    Представление пака для корзины.
-
-    Скидки СКЛАДЫВАЮТСЯ и применяются ОДНИМ РАЗОМ от розничной суммы —
-    подтверждено заказчиком на примере: пак "Здоровье" (розница 15 954 ₽)
-    для уровня "Военачальник" (база 15% + уровень 15% = 30%):
-        15 954 × (1 − 30%) = 11 168 ₽
-    (а НЕ последовательно: 15954×0.85×0.85 — так было раньше, это неверно).
-
-    tier_id — id активного уровня членства пользователя (None = без членства,
-    тогда действует только базовая скидка BASE_DISCOUNT).
-    """
+    """Складывает скидки от розницы и добавляет наценку после округления."""
     import subscription_tiers
 
     p = PACKS_BY_ID.get(pack_id)
@@ -150,8 +95,7 @@ def price_for(pack_id: int, tier_id: int | None = None) -> int:
     return pack_as_cart_item(pack_id, tier_id)["price"]
 
 
-def total_discount_percent(tier_id: int | None = None) -> int:
-    """Суммарный процент скидки (база + уровень) — для отображения в тексте."""
-    import subscription_tiers
-    tier_discount = subscription_tiers.pack_discount_for(tier_id)
-    return int(round((BASE_DISCOUNT + tier_discount) * 100))
+def total_discount_percent(pack_id: int, tier_id: int | None = None) -> int:
+    """Экономия относительно розницы после округления цены и наценки."""
+    retail_total = PACKS_BY_ID[pack_id]["retail_total"]
+    return round(100 * (retail_total - price_for(pack_id, tier_id)) / retail_total)

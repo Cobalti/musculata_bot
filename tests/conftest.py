@@ -32,6 +32,9 @@ def app(monkeypatch, tmp_path):
     connect = sqlite3.connect
 
     def connect_temporary(database, *args, **kwargs):
+        if kwargs.get("uri"):
+            assert database.startswith(f"{tmp_path.as_uri()}/")
+            return connect(database, *args, **kwargs)
         return connect(tmp_path / Path(database).name, *args, **kwargs)
 
     monkeypatch.setattr(sqlite3, "connect", connect_temporary)
@@ -55,8 +58,7 @@ def app(monkeypatch, tmp_path):
         "send_message", "delete_message", "send_invoice", "answer_pre_checkout_query",
     ):
         monkeypatch.setattr(main.bot, method, Mock())
-    for method in ("send_activated", "send_level_changed", "send_renewed"):
-        monkeypatch.setattr(main.oath_sync, method, Mock())
+    monkeypatch.setattr(main.oath_sync, "send_renewed", Mock())
     monkeypatch.setattr(main.order_access, "grant_access", Mock())
     monkeypatch.setattr(wsgi.app, "testing", True)
     return wsgi

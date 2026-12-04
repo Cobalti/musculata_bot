@@ -1,0 +1,23 @@
+[Unit]
+Description=Musculata webhook server
+After=network.target
+
+[Service]
+User=musculata
+Group=musculata
+WorkingDirectory=/opt/musculata/app
+EnvironmentFile=/etc/musculata/bot.env
+Environment=MUSCULATA_DATA_DIR=/var/lib/musculata MUSCULATA_JOURNAL_ONLY=1 PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/musculata/.venv/bin/gunicorn --bind 127.0.0.1:8000 --workers 1 --worker-class sync --timeout 40 wsgi:app
+Restart=on-failure
+RestartSec=5
+StateDirectory=musculata
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

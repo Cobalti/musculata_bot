@@ -1,38 +1,4 @@
-"""
-pack4_db.py — бесплатный ежемесячный пак №4 для участников Сообщества.
-
-Из ТЗ по подпискам (см. subscription_tiers.COMMON_PERKS): "Бесплатный
-пак №4 — уникальный, отдельно не продаётся, состав меняется каждый
-месяц". Доступен только тем, у кого сейчас активно членство (любой
-уровень, состав один и тот же для всех — разница только в праве
-вообще его получить).
-
-Админ обновляет состав раз в месяц командой /setpack4 прямо в боте
-(см. main.py) — сознательно НЕ веб-панель, чтобы не плодить лишнюю
-инфраструктуру ради одной простой задачи "раз в месяц вписать список".
-
-ВАЖНО: бот не занимается физической отправкой — это делает человек.
-Роль бота — честно фиксировать, кто имеет право и кто уже забрал пак
-в этом месяце (claim), и уведомлять админа о каждом заборе, чтобы было
-видно, кому физически готовить посылку.
-
-СХЕМА:
-    pack4_composition (
-        month_key   -- PK, "2026-08" (год-месяц — так состав естественно
-                       меняется раз в месяц и хранится история прошлых)
-        items_json  -- JSON-список [{"name","brand","price"}, ...]
-                       (price — розничная цена товара, просто для
-                       информации подписчику, сам пак бесплатный)
-        gift        -- опциональный текст доп. бонуса
-        set_at      -- когда админ задал состав
-    )
-    pack4_claims (
-        telegram_id + month_key -- составной PK, кто уже забрал пак
-                                    в этом месяце (защита от повторного
-                                    начисления)
-        claimed_at
-    )
-"""
+"""Состав и выдача пака №4 хранятся по месяцам. Участник может забрать пак один раз за месяц."""
 
 import sqlite3
 import os
@@ -43,7 +9,7 @@ from contextlib import contextmanager
 
 logger = logging.getLogger("pack4_db")
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "pack4.db")
+DB_PATH = os.path.join(os.environ.get("MUSCULATA_DATA_DIR", os.path.dirname(__file__)), "pack4.db")
 
 
 def _init_db():
@@ -72,8 +38,7 @@ def _init_db():
 
 @contextmanager
 def _connect():
-    # WAL + busy_timeout — та же защита от конкурентного доступа, что и
-    # в остальных базах проекта (см. subscriptions_db.py и т.д.).
+    # WAL и busy_timeout позволяют обслуживать параллельные запросы.
     conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA busy_timeout=10000")
@@ -90,7 +55,7 @@ def current_month_key() -> str:
 
 
 def set_composition(items: list[dict], gift: str | None = None, month_key: str | None = None) -> None:
-    """Задаёт состав пака на месяц (по умолчанию — текущий). Вызывается администратором."""
+    """Сохраняет состав пака на указанный или текущий месяц."""
     month_key = month_key or current_month_key()
     with _connect() as conn:
         conn.execute(
@@ -135,20 +100,19 @@ def has_claimed(telegram_id: int) -> bool:
     return row is not None
 
 
-def claim(telegram_id: int) -> bool:
-    """
-    Отмечает, что пользователь забрал пак в этом месяце. Возвращает False,
-    если уже забирал (защита от повторного получения) — тогда ничего
-    не меняет и не пишет повторную запись.
-    """
-    if has_claimed(telegram_id):
-        return False
-    month_key = current_month_key()
+def claim(telegram_id: int, month_key: str | None = None) -> bool:
+    """Фиксирует получение пака один раз за выбранный месяц."""
+    month_key = month_key or current_month_key()
     with _connect() as conn:
-        conn.execute(
-            "INSERT INTO pack4_claims (telegram_id, month_key, claimed_at) VALUES (?, ?, ?)",
+        inserted = conn.execute(
+            """
+            INSERT INTO pack4_claims (telegram_id, month_key, claimed_at)
+            VALUES (?, ?, ?) ON CONFLICT (telegram_id, month_key) DO NOTHING
+            """,
             (telegram_id, month_key, datetime.now(timezone.utc).isoformat()),
         )
+    if not inserted.rowcount:
+        return False
     logger.info("Пак №4 забран: telegram_id=%s месяц=%s", telegram_id, month_key)
     return True
 

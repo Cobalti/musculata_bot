@@ -1,4 +1,4 @@
-import logging_setup  # noqa: F401  — настраивает логирование в файл при импорте, должен быть первым
+import logging_setup  # noqa: F401  Настраивает логирование до других импортов.
 
 import logging
 import os
@@ -6,7 +6,7 @@ import telebot
 from telebot import types
 from datetime import datetime
 
-from config import BOT_TOKEN, ADMIN_CHAT_ID
+from config import BOT_TOKEN, ADMIN_CHAT_ID, LOCAL_MODE
 from products import PRODUCTS_BY_ID, category_by_index
 import keyboards
 from keyboards import ALL_CATEGORIES
@@ -21,10 +21,12 @@ import orders_db
 import subscriptions_db
 import subscription_tiers
 import referrals_db
+from referral_rewards import apply_referral_reward
 import consent_db
 import health_check
 import pack4_db
 import payments
+from redaction import redact_secrets
 import order_access
 import oath_sync
 import emoji_ui
@@ -32,50 +34,21 @@ import emoji_ids
 import packs
 
 logger = logging.getLogger("main")
-# num_threads=2 — дефолт библиотеки, слишком мало: при нескольких почти
-# одновременных нажатиях (например, быстро листаешь карточки уровней при
-# тестировании, или несколько живых пользователей одновременно) запросы
-# встают в очередь на свободный поток, и пока ждут — Telegram успевает
-# счесть колбэк "протухшим" ("query is too old"), даже если сам код
-# обработчика уже отвечает мгновенно. 16 — с хорошим запасом на несколько
-# одновременных тестировщиков; это чисто потоки ожидания сети, не нагрузка
-# на CPU, так что цена увеличения минимальна.
-bot = telebot.TeleBot(BOT_TOKEN, num_threads=16)
+# Вебхук ждёт обработку синхронно, прямой запуск использует polling.
+bot = telebot.TeleBot(BOT_TOKEN, threaded=__name__ == "__main__", num_threads=16)
 
 
 def safe_answer_callback_query(call_id, text=None, show_alert=False):
-    """
-    Обёртка над bot.answer_callback_query — если Telegram отклоняет ответ
-    как "query is too old" (кнопка "протухла" — обычно при высокой
-    одновременной нагрузке от нескольких пользователей), просто тихо
-    логируем и идём дальше, НЕ роняя весь обработчик исключением.
-
-    ВАЖНО: answer_callback_query — почти всегда первая строка в каждом
-    обработчике (специально так сделано, чтобы отвечать до медленных
-    операций — см. errors.py). Раньше, если именно ЭТОТ вызов падал
-    с ошибкой, весь остальной код обработчика вообще не выполнялся —
-    пользователь не получал ни результата нажатия (каталог/карточка
-    товара просто не показывались), ни вменяемой причины, кроме общего
-    "что-то пошло не так". Теперь при этой конкретной, безобидной по
-    сути ошибке (Telegram просто не даёт закрыть "часики" на кнопке
-    чуть позже обычного) обработчик продолжает работать как ни в чём
-    не бывало — пользователь получает то, что запрашивал, просто без
-    визуального подтверждения нажатия на самой кнопке.
-    """
+    """Закрывает индикатор кнопки, не прерывая действие при ошибке Telegram."""
     try:
         bot.answer_callback_query(call_id, text, show_alert=show_alert)
     except Exception as e:
         logger.info("answer_callback_query не удался (не критично, продолжаем): %s", e)
 
-# Пока у нас нет реальных фотографий товаров — используем общую
-# картинку-заглушку. Когда будут настоящие фото, достаточно будет
-# добавить в products.json поле "image" (путь к файлу) и слегка
-# доработать handle_view_product, чтобы брать картинку из товара.
+# Общая фотография для карточек товаров.
 PLACEHOLDER_IMAGE_PATH = os.path.join(os.path.dirname(__file__), "media", "placeholder.png")
 
-# Тексты всех кнопок постоянного меню — используется, чтобы отличить
-# "пользователь печатает вопрос в поддержку" от "пользователь нажал
-# другую кнопку меню" (см. handle_support_message ниже).
+# Кнопки меню прерывают ввод вопроса в поддержку.
 MENU_BUTTON_TEXTS = {
     keyboards.BTN_CATALOG,
     keyboards.BTN_ORDER_SUBSCRIPTION,
@@ -89,12 +62,7 @@ MENU_BUTTON_TEXTS = {
 # ---------- Вспомогательные функции ----------
 
 def delete_user_message(message):
-    """
-    Удаляет сообщение, которое пользователь отправил нажатием на кнопку
-    меню (текст кнопки прилетает боту как обычное входящее сообщение).
-    Bot API разрешает ботам удалять входящие сообщения в личных чатах —
-    это официально поддерживаемая возможность, не хак.
-    """
+    """Удаляет входящее сообщение, если Telegram это разрешает."""
     try:
         bot.delete_message(message.chat.id, message.message_id)
     except Exception:
@@ -102,22 +70,7 @@ def delete_user_message(message):
 
 
 def show_content(chat_id, user_id, text, reply_markup=None, parse_mode=None):
-    """
-    Показывает "экран" (каталог/корзина/заглушка), удаляя предыдущий.
-
-    reply_markup может быть либо обычным telebot-объектом
-    (InlineKeyboardMarkup), либо словарём для эмодзи-кнопок из emoji_ui
-    (форма {"inline_keyboard": [[{...}]]}). В случае словаря отправка идёт
-    через прямой Bot API (emoji_ui), чтобы эмодзи на кнопках отобразились.
-
-    ВАЖНО: эти сообщения НИКОГДА не несут ReplyKeyboardMarkup — поэтому
-    постоянное меню внизу (отправленное один раз при первом /start)
-    вообще не затрагивается ни при каких переходах между разделами.
-
-    parse_mode: "HTML" нужен там, где в тексте используются кастомные
-    эмодзи через <tg-emoji emoji-id="...">заглушка</tg-emoji>.
-    Для эмодзи-словарей parse_mode всегда HTML (emoji_ui сам его ставит).
-    """
+    """Заменяет текущий экран, сохраняя нижнее меню."""
     old_id = state.get_content(user_id)
     if old_id:
         try:
@@ -137,34 +90,8 @@ def show_content(chat_id, user_id, text, reply_markup=None, parse_mode=None):
     return msg
 
 
-def edit_content(chat_id, message_id, text, reply_markup=None, parse_mode="HTML"):
-    """
-    Редактирует существующее сообщение. Работает и с обычным telebot-объектом,
-    и со словарём эмодзи-клавиатуры — сам роутит в нужный API.
-    """
-    if isinstance(reply_markup, dict):
-        return emoji_ui.edit_message_with_emoji(chat_id, message_id, text, reply_markup=reply_markup)
-    try:
-        return bot.edit_message_text(
-            text, chat_id, message_id,
-            reply_markup=reply_markup, parse_mode=parse_mode,
-        )
-    except Exception as e:
-        logger.warning("edit_content не смог отредактировать сообщение: %s", e)
-        return None
-
-
 def edit_or_resend(chat_id, user_id, message_id, text, reply_markup=None):
-    """
-    Пытается отредактировать сообщение (быстро, без "мигания" интерфейса).
-    Если не получилось — например, Telegram вернул "message to edit not
-    found" (сообщение удалено, слишком старое, или пользователь тапнул
-    по устаревшей клавиатуре) — удаляет то, что осталось, и отправляет
-    новое сообщение взамен, обновляя state.content на его message_id.
-
-    Без этого запасного пути пользователь просто не видел бы обновления
-    экрана вообще: колбэк отвечен, а редактирование молча проваливается.
-    """
+    """Редактирует экран или отправляет его заново, например при переходе от фото к тексту."""
     result = emoji_ui.edit_message_with_emoji(chat_id, message_id, text, reply_markup=reply_markup)
     if result.get("ok"):
         return result
@@ -180,14 +107,7 @@ def edit_or_resend(chat_id, user_id, message_id, text, reply_markup=None):
 
 
 def _handle_referral_start_param(message):
-    """
-    Разбирает /start с параметром из ссылки t.me/<bot>?start=<referrer_id>
-    (Telegram превращает такую ссылку в текст сообщения "/start 123456789").
-
-    Реферальная связь фиксируется ТОЛЬКО для совсем новых пользователей —
-    если у этого telegram_id уже есть согласие на ОПД (то есть он раньше
-    пользовался ботом), это не "новый клиент", связь не создаём.
-    """
+    """Сохраняет приглашение, если новый пользователь пришёл по реферальной ссылке."""
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
         return
@@ -216,22 +136,32 @@ def _handle_referral_start_param(message):
         bot.send_message(
             referrer_id,
             f"{_sword} <b>По твоей ссылке пришёл новый соратник!</b>\n\n"
-            f"Он получит скидку {referrals_db.INVITEE_DISCOUNT_PERCENT}% на первую "
-            f"оплату вступления в сообщество. Как только он вступит — это засчитается тебе.",
+            f"Он получит скидку {referrals_db.INVITEE_DISCOUNT_PERCENT}% на первое вступление в Сообщество. "
+            f"Приглашение засчитается после оплаты.",
             parse_mode="HTML",
         )
     except Exception:
         logger.warning("Не удалось уведомить пригласившего user_id=%s", referrer_id)
 
 
-# ---------- Старт: согласие на обработку ПД + меню создаётся один раз ----------
+# ---------- Старт и согласие на обработку ПД ----------
+
+def _send_welcome_menu(chat_id: int, user_id: int) -> None:
+    menu_msg = bot.send_message(
+        chat_id,
+        f'<tg-emoji emoji-id="{emoji_ids.SWORD}">⚔️</tg-emoji> <b>Приветствую, соратник!</b>\n\n'
+        f'<tg-emoji emoji-id="{emoji_ids.SHIELD}">🛡</tg-emoji> Здесь можно выбрать снаряжение и вступить в Сообщество.\n'
+        f'<tg-emoji emoji-id="{emoji_ids.SCROLL}">📜</tg-emoji> Начни с меню внизу.',
+        reply_markup=keyboards.main_menu(),
+        parse_mode="HTML",
+    )
+    state.set_menu(user_id, menu_msg.message_id)
+
 
 @bot.message_handler(commands=["start"])
 @safe_handler(bot, require_consent=False)
 def start_message(message):
-    # /start в общем чате/канале Сообщества (где бот теперь администратор,
-    # см. order_access.py) не должен запускать личный сценарий согласия
-    # на ОПД и открытия меню — это всё имеет смысл только в личном диалоге.
+    # Согласие и меню показываются только в личном чате.
     if getattr(message.chat, "type", "private") != "private":
         return
 
@@ -245,37 +175,12 @@ def start_message(message):
     _handle_referral_start_param(message)
 
     if not consent_db.has_consent(user_id):
-        # Жёсткий вариант согласия: без нажатия кнопки "Принимаю" бот
-        # дальше меню не показывает вообще (see errors.safe_handler —
-        # он же блокирует и остальные разделы для этого пользователя).
-        #
-        # ВАЖНО: раньше повторный /start слал только текстовое напоминание
-        # "нажми кнопку выше", полагаясь на то, что кнопка из первого
-        # сообщения ещё видна и работает. На практике поймали реальный
-        # случай, когда кнопка не дошла до пользователя вообще (см. фикс
-        # в emoji_ui.py про несуществующее поле "style") — человек писал
-        # /start пять раз подряд и просто утыкался в напоминание про
-        # кнопку, которой физически не было. Теперь при КАЖДОМ /start без
-        # согласия шлём заново полное сообщение с кнопкой — это чуть более
-        # многословно в чате, зато гарантированно рабочий путь вперёд.
-        result = emoji_ui.send_message_with_emoji(
+        emoji_ui.send_message_with_emoji(
             message.chat.id, CONSENT_TEXT,
             reply_markup=keyboards.consent_keyboard_dict(),
         )
-        if result.get("ok"):
-            state.set_consent_message(user_id, result["result"]["message_id"])
         return
 
-    # Меню пересоздаём при КАЖДОМ /start — не только при первом обращении.
-    # Раньше меню создавалось один раз и больше не трогалось, из расчёта,
-    # что оно просто остаётся в чате навсегда. Но если пользователь сам
-    # чистит историю чата на своём устройстве — бот никак не может об
-    # этом узнать (Telegram не шлёт боту такое событие), и старое меню
-    # визуально пропадает, а бот считает, что оно всё ещё есть, и не
-    # присылает новое. Итог — пользователь остаётся с пустым чатом без
-    # меню вообще. Поэтому теперь /start ВСЕГДА гарантированно показывает
-    # свежее меню: если старое ещё живо — удаляем и заменяем; если его уже
-    # нет (чат чистили) — попытка удаления просто тихо ни на что не влияет.
     old_menu_id = state.get_menu(user_id)
     if old_menu_id:
         try:
@@ -283,28 +188,19 @@ def start_message(message):
         except Exception:
             pass
 
-    menu_msg = bot.send_message(
-        message.chat.id,
-        f'<tg-emoji emoji-id="{emoji_ids.SWORD}">⚔️</tg-emoji> <b>Приветствую, соратник!</b>\n\n'
-        f'<tg-emoji emoji-id="{emoji_ids.SHIELD}">🛡</tg-emoji> Перед тобой снаряжение для покорения новых вершин силы.\n'
-        f'<tg-emoji emoji-id="{emoji_ids.SCROLL}">📜</tg-emoji> Меню внизу — твой компас, оно всегда под рукой.',
-        reply_markup=keyboards.main_menu(),
-        parse_mode="HTML",
-    )
-    state.set_menu(user_id, menu_msg.message_id)
+    _send_welcome_menu(message.chat.id, user_id)
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "consent_accept")
 @safe_handler(bot, require_consent=False)
 def handle_consent_accept(call):
-    """Пользователь нажал '✅ Принимаю' — фиксируем согласие и открываем меню."""
+    """Сохраняет согласие и при необходимости открывает меню."""
     user_id = call.from_user.id
     consent_db.give_consent(user_id)
     analytics.log_event(user_id, call.from_user.username, "consent_accepted")
     safe_answer_callback_query(call.id, "Принято ⚔")
 
-    # Убираем кнопку из уже показанного уведомления и помечаем его принятым —
-    # само уведомление остаётся в чате навсегда, как юридический текст.
+    # Оставляем текст согласия в чате и убираем кнопку.
     _news = f'<tg-emoji emoji-id="{emoji_ids.NEWS}">🗞</tg-emoji>'
     emoji_ui.edit_message_with_emoji(
         call.message.chat.id, call.message.message_id,
@@ -313,15 +209,7 @@ def handle_consent_accept(call):
     )
 
     if not state.get_menu(user_id):
-        menu_msg = bot.send_message(
-            call.message.chat.id,
-            f'<tg-emoji emoji-id="{emoji_ids.SWORD}">⚔️</tg-emoji> <b>Приветствую, соратник!</b>\n\n'
-            f'<tg-emoji emoji-id="{emoji_ids.SHIELD}">🛡</tg-emoji> Перед тобой снаряжение для покорения новых вершин силы.\n'
-            f'<tg-emoji emoji-id="{emoji_ids.SCROLL}">📜</tg-emoji> Меню внизу — твой компас, оно всегда под рукой.',
-            reply_markup=keyboards.main_menu(),
-            parse_mode="HTML",
-        )
-        state.set_menu(user_id, menu_msg.message_id)
+        _send_welcome_menu(call.message.chat.id, user_id)
 
 
 # ---------- Каталог: сначала выбор категории ----------
@@ -344,7 +232,7 @@ def handle_catalog_button(message):
 @safe_handler(bot)
 def handle_catlist(call):
     safe_answer_callback_query(call.id)
-    edit_content(
+    emoji_ui.edit_message_with_emoji(
         call.message.chat.id,
         call.message.message_id,
         f'<tg-emoji emoji-id="{emoji_ids.SCROLL}">📜</tg-emoji> Выбери категорию снаряжения:',
@@ -352,11 +240,7 @@ def handle_catlist(call):
     )
 
 
-# ---------- Военные Сундуки (паки) — в каталоге ----------
-# Готовые наборы товаров со скидкой 15% против розницы. Живут в каталоге,
-# подписка для покупки НЕ нужна — её может купить кто угодно. Присягнувшим
-# участникам сообщества полагается дополнительная скидка 5/10/15% в зависимости от уровня
-# (см. subscription_tiers.pack_discount_for).
+# ---------- Военные Сундуки ----------
 
 
 def _pack_intro_text(tier_id) -> str:
@@ -366,10 +250,8 @@ def _pack_intro_text(tier_id) -> str:
 
     lines = [
         f"{_shield} <b>Военные Сундуки</b>\n",
-        f"{_sword} Готовые наборы снаряжения — всё нужное в одном сундуке, "
-        f"собрано под конкретный ранг воина.",
-        f"{_diamond} Каждый сундук уже дешевле на <b>15%</b>, чем те же товары "
-        f"поштучно.",
+        f"{_sword} Готовые наборы снаряжения для разных целей.",
+        f"{_diamond} Цены сундуков уже учитывают скидку от розницы и наценку {packs.PRICE_SURCHARGE} ₽.",
     ]
 
     discount = subscription_tiers.pack_discount_for(tier_id)
@@ -377,12 +259,12 @@ def _pack_intro_text(tier_id) -> str:
         tier = subscription_tiers.get_tier(tier_id)
         lines.append(
             f"\n{_diamond} <b>Твоё членство «{tier['name']}» даёт ещё "
-            f"−{int(discount * 100)}%</b> — цены ниже уже с учётом этого."
+            f"−{int(discount * 100)}% от розничной суммы</b>. Эта скидка уже учтена в ценах."
         )
     else:
         lines.append(
             f"\n{_shield} <i>Участники сообщества получают на сундуки "
-            f"дополнительную скидку до 15%.</i>"
+            f"дополнительную скидку до 15% от розничной суммы.</i>"
         )
 
     lines.append("\nВыбери свой:")
@@ -392,7 +274,7 @@ def _pack_intro_text(tier_id) -> str:
 @bot.callback_query_handler(func=lambda c: c.data == "packs_list")
 @safe_handler(bot)
 def handle_packs_list(call):
-    """Список сундуков. Точка входа — кнопка внизу категорий каталога."""
+    """Открывает список сундуков из каталога."""
     safe_answer_callback_query(call.id)
     user_id = call.from_user.id
     tier_id = subscriptions_db.get_active_tier_id(user_id)
@@ -400,18 +282,9 @@ def handle_packs_list(call):
 
     text = _pack_intro_text(tier_id)
     kb = keyboards.packs_list_keyboard_dict(tier_id)
-    result = emoji_ui.edit_message_with_emoji(
-        call.message.chat.id, call.message.message_id, text, reply_markup=kb,
+    edit_or_resend(
+        call.message.chat.id, user_id, call.message.message_id, text, reply_markup=kb,
     )
-    if not result.get("ok"):
-        # пришли с фото-экрана (карточка товара) — edit не сработает
-        try:
-            bot.delete_message(call.message.chat.id, call.message.message_id)
-        except Exception:
-            pass
-        sent = emoji_ui.send_message_with_emoji(call.message.chat.id, text, reply_markup=kb)
-        if sent.get("ok"):
-            state.set_content(user_id, sent["result"]["message_id"])
 
 
 def _pack_detail_text(pack: dict, tier_id) -> str:
@@ -423,6 +296,7 @@ def _pack_detail_text(pack: dict, tier_id) -> str:
 
     final_price = packs.price_for(pack["id"], tier_id)
     discount = subscription_tiers.pack_discount_for(tier_id)
+    total_pct = packs.total_discount_percent(pack["id"], tier_id)
 
     lines = [
         f"{_shield} <b>Сундук «{pack['name']}»</b>",
@@ -431,28 +305,28 @@ def _pack_detail_text(pack: dict, tier_id) -> str:
         f"{_scroll} <b>Что внутри:</b>",
     ]
     for item in pack["items"]:
-        lines.append(f"{_sword} {item['name']} <i>({item['brand']})</i> — {item['price']} ₽")
+        lines.append(f"{_sword} {item['name']} <i>({item['brand']})</i>: {item['price']} ₽")
 
     lines += [
         "",
         f"Поштучно в рознице: <s>{pack['retail_total']} ₽</s>",
     ]
 
+    savings = f"Экономия: <b>{pack['retail_total'] - final_price} ₽</b> (−{total_pct}%)"
     if discount:
         tier = subscription_tiers.get_tier(tier_id)
-        total_pct = packs.total_discount_percent(tier_id)
         lines += [
-            f"{_diamond} <b>Твоя цена: {final_price} ₽</b> "
-            f"<i>(−{total_pct}% — базовая скидка 15% + членство «{tier['name']}»)</i>",
-            f"Экономия: <b>{pack['retail_total'] - final_price} ₽</b>",
+            f"{_diamond} <b>Твоя цена: {final_price} ₽</b> <i>(членство «{tier['name']}»)</i>",
+            savings,
         ]
     else:
+        member_price = min(packs.price_for(pack["id"], tier["id"]) for tier in subscription_tiers.TIERS)
         lines += [
             f"{_diamond} <b>Цена сундука: {final_price} ₽</b>",
-            f"Экономия: <b>{pack['retail_total'] - final_price} ₽</b> (−{packs.total_discount_percent(None)}%)",
+            savings,
             "",
             f"{_shield} <i>Вступив в сообщество, этот сундук стоил бы "
-            f"от {packs.price_for(pack['id'], subscription_tiers.TIERS[0]['id'])} ₽.</i>",
+            f"от {member_price} ₽.</i>",
         ]
 
     if pack.get("gift"):
@@ -485,7 +359,7 @@ def handle_pack_detail(call):
 @bot.callback_query_handler(func=lambda c: c.data.startswith("pack_add:"))
 @safe_handler(bot)
 def handle_pack_add(call):
-    """Кладёт сундук в корзину — доступно всем, членство в сообществе не требуется."""
+    """Кладёт сундук в корзину. Членство для покупки не требуется."""
     pack_id = int(call.data.split(":")[1])
     pack = packs.get_pack(pack_id)
     if not pack:
@@ -527,23 +401,8 @@ def handle_category_page(call):
             call.from_user.id, call.from_user.username, "view_category", category_name or "Все товары"
         )
 
-    # Сюда попадаем и с обычной пагинации (текстовое сообщение), и с
-    # кнопки "К каталогу" внутри карточки товара (там сообщение с фото).
-    # edit_message_text не умеет превращать фото-сообщение в текстовое,
-    # поэтому пытаемся сначала edit — если не вышло, удаляем и отправляем
-    # новое текстовое.
     kb = keyboards.catalog_page_keyboard_dict(page, call.from_user.id, cat_idx)
-    result = emoji_ui.edit_message_with_emoji(
-        call.message.chat.id, call.message.message_id, header, reply_markup=kb,
-    )
-    if not result.get("ok"):
-        try:
-            bot.delete_message(call.message.chat.id, call.message.message_id)
-        except Exception:
-            pass
-        sent = emoji_ui.send_message_with_emoji(call.message.chat.id, header, reply_markup=kb)
-        if sent.get("ok"):
-            state.set_content(call.from_user.id, sent["result"]["message_id"])
+    edit_or_resend(call.message.chat.id, call.from_user.id, call.message.message_id, header, reply_markup=kb)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("view:"))
@@ -563,11 +422,7 @@ def handle_view_product(call):
         f"{product['name']} ({product['price']} ₽)",
     )
 
-    # У сообщений с фото и без фото в Telegram разный тип — простой
-    # edit_message_text не может добавить картинку туда, где её не было.
-    # Поэтому удаляем старое "экранное" сообщение и отправляем новое,
-    # уже с фотографией. Это единственный корректный способ показать
-    # изображение в карточке товара без "мигания" нижнего меню.
+    # Telegram не позволяет добавить фото при правке текстового сообщения.
     try:
         bot.delete_message(call.message.chat.id, call.message.message_id)
     except Exception:
@@ -601,8 +456,7 @@ def handle_add_to_cart(call):
 
     safe_answer_callback_query(call.id, "Добавлено ⚔")
 
-    # Обновляем только клавиатуру под карточкой товара — через прямой
-    # API, потому что клавиатура теперь эмодзи-словарь (не telebot-объект).
+    # Словарь клавиатуры с эмодзи передаём напрямую в Bot API.
     import requests as _rq
     _rq.post(
         f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup",
@@ -647,17 +501,7 @@ def handle_remove_item(call):
 @bot.callback_query_handler(func=lambda c: c.data == "checkout")
 @safe_handler(bot)
 def handle_checkout(call):
-    """
-    Оформление заказа через реальную интеграцию с сайтом (integrations.py).
-
-    Раньше здесь была локальная генерация условной ссылки
-    (build_checkout_url) — теперь бот действительно отправляет корзину
-    на сайт Фёдора, получает order_id и готовую ссылку на оплату.
-
-    ВАЖНО: пока Фёдор не пришлёт X_BOT_TOKEN, эта функция технически
-    рабочая, но реальный запрос будет падать с ошибкой — это ожидаемо,
-    интеграция не активна до получения токена (см. integrations.py).
-    """
+    """Создаёт заказ в магазине и показывает ссылку на оплату."""
     user_id = call.from_user.id
     user_cart = cart.get_cart(user_id)
 
@@ -668,13 +512,7 @@ def handle_checkout(call):
     safe_answer_callback_query(call.id)
     items_list = list(user_cart.keys())
 
-    # Реферальная скидка 20% по Excel даётся на ПРИСЯГУ, а не на обычный
-    # заказ — поэтому здесь всегда стандартный промокод бота. НО: по
-    # документации сайта (wp_endpoints_api.pdf) обычный купон
-    # ДОПОЛНИТЕЛЬНО К ПАКУ НЕ ПРИМЕНЯЕТСЯ — скидка на пак (15% база +
-    # скидка уровня членства) считается сайтом отдельно и самостоятельно.
-    # Если в корзине есть хоть один пак — промокод не отправляем вообще,
-    # чтобы не запутать сайт конфликтующими скидками.
+    # Магазин рассчитывает скидку на сундуки отдельно. Купон для корзины с сундуками не передаём.
     has_pack_in_cart = any(packs.is_pack_id(item_id) for item_id in items_list)
     promo_code = None if has_pack_in_cart else "TELEGRAM10"
 
@@ -682,6 +520,7 @@ def handle_checkout(call):
         telegram_id=user_id,
         items=items_list,
         promotions=promo_code,
+        request_id=f"order-tg-{call.id}",
     )
 
     if response.get("status") == "error" or not response.get("checkout_url"):
@@ -692,21 +531,17 @@ def handle_checkout(call):
             user_id,
             f"{_sword} <b>Не удалось оформить заказ.</b>\n\n"
             "Сайт временно недоступен, либо интеграция ещё не настроена. "
-            "Попробуй чуть позже — или напиши в поддержку "
+            "Попробуй позже или напиши в поддержку "
             "(Настройки → Поддержка).",
             parse_mode="HTML",
         )
-        # Колбэк уже подтверждён выше (до create_order) — здесь просто
-        # завершаем обработку, повторно отвечать на тот же callback_query
-        # нельзя (Telegram отклонит второй ответ).
         return
 
     order_id = response.get("order_id")
     checkout_url = response.get("checkout_url")
     missing_reported = response.get("missing_items_reported", False)
 
-    # Сохраняем заказ в своей БД — это единственное место, где будет
-    # жить история покупок пользователя (личного кабинета на сайте не будет).
+    # Локальная запись нужна для истории заказов и вебхука оплаты.
     orders_db.create_order_record(
         telegram_id=user_id,
         site_order_id=order_id,
@@ -718,8 +553,7 @@ def handle_checkout(call):
 
     warning = (
         f'<tg-emoji emoji-id="{emoji_ids.SHIELD}">🛡</tg-emoji> '
-        "Некоторые товары оказались недоступны — счёт сформирован "
-        "только на доступные позиции.\n\n"
+        "Некоторых товаров нет в наличии. В счёт вошли только доступные позиции.\n\n"
         if missing_reported else ""
     )
     _diamond = f'<tg-emoji emoji-id="{emoji_ids.DIAMOND}">💎</tg-emoji>'
@@ -728,39 +562,31 @@ def handle_checkout(call):
         "Нажми кнопку ниже, чтобы завершить оплату на сайте."
     )
 
-    # Кнопка оплаты — зелёная (style="success"), с фирменным эмодзи 💎
     keyboard = emoji_ui.build_emoji_keyboard([[
         emoji_ui.build_emoji_button(
             "Перейти к оплате", url=checkout_url,
-            style="success", icon_custom_emoji_id=emoji_ids.DIAMOND,
+            icon_custom_emoji_id=emoji_ids.DIAMOND,
         )
     ]])
     result = emoji_ui.send_message_with_emoji(call.message.chat.id, text, reply_markup=keyboard)
     if result.get("ok"):
         state.set_content(user_id, result["result"]["message_id"])
     else:
-        # Fallback на обычную кнопку, если Telegram не принял (например,
-        # владелец бота ещё без Premium — тогда icon_custom_emoji_id
-        # игнорируется, но само сообщение всё равно должно уйти).
+        # Если кнопка с кастомным эмодзи не отправилась, используем обычную.
         markup = types.InlineKeyboardMarkup()
         markup.add(types.InlineKeyboardButton("Перейти к оплате", url=checkout_url))
         show_content(call.message.chat.id, user_id, text, reply_markup=markup, parse_mode="HTML")
 
 
-    # Корзину чистим сразу после успешного создания заказа на сайте —
-    # дальнейший статус (оплачен/нет) отслеживается через вебхук
-    # payment-success, который обновит запись в orders_db.
     cart.clear_cart(user_id)
 
 
-# ---------- Пригласить соратника (реферальная система) ----------
-# Правила из Excel заказчика: приглашённый получает скидку 20% на первую
-# годовое вступление в сообщество; у пригласившего есть ступени 1 / 3 / 6 приглашённых.
-# ⚠️ Что именно даётся пригласившему на каждой ступени — в Excel НЕ указано
-# (колонка пустая), поэтому здесь показываем только прогресс. Как только
-# заказчик определится — вписать в referrals_db.MILESTONE_REWARDS.
+# ---------- Пригласить соратника ----------
 
-REFERRAL_LINK_BASE = "https://t.me/musculataclub_bot"
+REFERRAL_LINK_BASE = "https://t.me/" + (
+    os.environ["MUSCULATA_LOCAL_BOT_USERNAME"] if LOCAL_MODE
+    else os.environ.get("BOT_USERNAME", "").strip().lstrip("@") or "musculataclub_bot"
+)
 
 
 def referral_link(user_id: int) -> str:
@@ -820,11 +646,7 @@ STATUS_LABELS = {
 @bot.message_handler(func=lambda m: m.text == keyboards.BTN_ORDERS)
 @safe_handler(bot)
 def handle_orders(message):
-    """
-    История заказов пользователя. Живёт только в нашей БД (orders_db),
-    т.к. личного кабинета на сайте не будет — сайт не хранит для нас
-    историю, только сам факт заказа + вебхуки о его статусе.
-    """
+    """Показывает последние заказы из локальной базы."""
     delete_user_message(message)
     state.clear_awaiting_support(message.from_user.id)
     user_id = message.from_user.id
@@ -839,7 +661,7 @@ def handle_orders(message):
             message.chat.id,
             user_id,
             f"{_ghost} <b>Твоя летопись пока пуста.</b>\n"
-            f"Загляни в {_scroll} <b>Каталог</b> — впиши в неё первую битву.",
+            f"Загляни в {_scroll} <b>Каталог</b>, чтобы выбрать снаряжение.",
             parse_mode="HTML",
         )
         return
@@ -847,17 +669,15 @@ def handle_orders(message):
     lines = [f"{_ghost} <b>Хроники твоих походов:</b>\n"]
     for order in orders:
         status_label = STATUS_LABELS.get(order["status"], order["status"])
-        order_id = order["site_order_id"] or "—"
-        total = f"{order['total']} ₽" if order["total"] else "—"
+        order_id = order["site_order_id"] or "-"
+        total = f"{order['total']} ₽" if order["total"] else "-"
         lines.append(f"<b>Заказ #{order_id}</b> · {status_label} · {total}")
 
     show_content(message.chat.id, user_id, "\n".join(lines), parse_mode="HTML")
 
 
 # ---------- Сообщество: уровни членства ----------
-# Три уровня из Excel заказчика: Оруженосец / Рыцарь / Военачальник.
-# Годовая оплата, оплата идёт на сайте (не через корзину).
-# Паки сюда НЕ входят — они в каталоге; членство в сообществе лишь даёт на них скидку.
+# Сундуки доступны в каталоге. Бот выставляет счёт за членство в Telegram.
 
 
 def _order_menu_text(sub: dict | None, has_sub: bool) -> str:
@@ -871,7 +691,7 @@ def _order_menu_text(sub: dict | None, has_sub: bool) -> str:
     if has_sub and sub:
         expires = _format_date(sub.get("expires_at"))
         lines.append(
-            f"{_diamond} <b>Ты в сообществе — уровень «{sub.get('tier_name')}»</b>"
+            f"{_diamond} <b>Твой уровень в Сообществе: «{sub.get('tier_name')}»</b>"
             + (f", до {expires}" if expires else "")
         )
         lines.append("")
@@ -885,8 +705,8 @@ def _order_menu_text(sub: dict | None, has_sub: bool) -> str:
 
     lines += [
         "",
-        f"{_diamond} Чем выше ранг — тем больше контента, поддержки "
-        f"и скидка на Военные Сундуки (до 15%).",
+        f"{_diamond} На старших рангах больше контента и поддержки. "
+        f"Дополнительная скидка на Военные Сундуки достигает 15% от розничной суммы.",
         "",
         "<b>Выбери уровень, чтобы посмотреть подробности:</b>",
     ]
@@ -903,20 +723,15 @@ def _format_date(iso_str) -> str | None:
 
 
 def _show_order_menu(chat_id: int, user_id: int, message_id: int | None = None):
-    """Показ экрана Сообщества. Из reply-кнопки — новое сообщение, из inline — правка."""
+    """Открывает Сообщество: отправляет новый экран или обновляет текущий."""
     sub = subscriptions_db.get_subscription(user_id)
     has_sub = subscriptions_db.has_active_subscription(user_id)
     text = _order_menu_text(sub, has_sub)
-    kb = keyboards.order_menu_keyboard_dict(has_sub)
+    kb = keyboards.order_menu_keyboard_dict(has_sub, 0 if has_sub else _membership_discount(user_id))
 
     if message_id:
-        result = emoji_ui.edit_message_with_emoji(chat_id, message_id, text, reply_markup=kb)
-        if result.get("ok"):
-            return
-        try:
-            bot.delete_message(chat_id, message_id)
-        except Exception:
-            pass
+        edit_or_resend(chat_id, user_id, message_id, text, reply_markup=kb)
+        return
 
     sent = emoji_ui.send_message_with_emoji(chat_id, text, reply_markup=kb)
     if sent.get("ok"):
@@ -944,8 +759,14 @@ def handle_order_menu_callback(call):
     _show_order_menu(call.message.chat.id, call.from_user.id, call.message.message_id)
 
 
-def _tier_detail_text(tier: dict, is_current: bool, invitee_discount: bool) -> str:
-    """Карточка уровня — всё, что даёт этот ранг, человеческим языком."""
+def _membership_discount(user_id: int) -> int:
+    if referrals_db.has_pending_invitee_discount(user_id):
+        return referrals_db.INVITEE_DISCOUNT_PERCENT
+    return 0
+
+
+def _tier_detail_text(tier: dict, is_current: bool, discount_percent: int) -> str:
+    """Показывает стоимость и привилегии уровня."""
     _shield = f'<tg-emoji emoji-id="{emoji_ids.SHIELD}">🛡</tg-emoji>'
     _diamond = f'<tg-emoji emoji-id="{emoji_ids.DIAMOND}">💎</tg-emoji>'
     _sword = f'<tg-emoji emoji-id="{emoji_ids.SWORD}">⚔️</tg-emoji>'
@@ -953,8 +774,9 @@ def _tier_detail_text(tier: dict, is_current: bool, invitee_discount: bool) -> s
     _news = f'<tg-emoji emoji-id="{emoji_ids.NEWS}">🗞</tg-emoji>'
     _ghost = f'<tg-emoji emoji-id="{emoji_ids.GHOST}">👻</tg-emoji>'
 
-    price = f"{tier['price_year']:,}".replace(",", " ")
-    per_month = f"{round(tier['price_year'] / 12):,}".replace(",", " ")
+    annual_price = subscription_tiers.membership_price(tier, discount_percent)
+    price = f"{annual_price:,}".replace(",", " ")
+    per_month = f"{round(annual_price / 12):,}".replace(",", " ")
 
     lines = [
         f"{_shield} <b>{tier['name']}</b>",
@@ -974,17 +796,20 @@ def _tier_detail_text(tier: dict, is_current: bool, invitee_discount: bool) -> s
     lines.append(f"{_ghost} {tier['merch']}")
     if tier["stickers"]:
         lines.append(f"{_ghost} {tier['stickers']}")
-    lines.append(f"{_shield} Скидка <b>{int(tier['pack_discount'] * 100)}%</b> на Военные Сундуки")
+    lines.append(
+        f"{_shield} Дополнительная скидка на Военные Сундуки: "
+        f"<b>{int(tier['pack_discount'] * 100)}% от розничной суммы</b>"
+    )
 
     lines += ["", f"{_scroll} <b>Плюс для всех уровней:</b>"]
     for perk in subscription_tiers.COMMON_PERKS:
         lines.append(f"• {perk}")
 
-    if invitee_discount and not is_current:
+    if discount_percent:
         lines += [
             "",
-            f"{_diamond} <b>Тебя пригласил соратник — на первое вступление в сообщество "
-            f"действует скидка {referrals_db.INVITEE_DISCOUNT_PERCENT}%!</b>",
+            f"{_diamond} <b>Тебя пригласил соратник. На первое вступление в сообщество "
+            f"действует скидка {discount_percent}%!</b>",
         ]
 
     return "\n".join(lines)
@@ -1004,25 +829,20 @@ def handle_tier_detail(call):
     has_sub = subscriptions_db.has_active_subscription(user_id)
     current_tier_id = subscriptions_db.get_active_tier_id(user_id)
     is_current = current_tier_id == tier_id
-    invitee_discount = referrals_db.has_pending_invitee_discount(user_id)
+    discount_percent = 0 if has_sub else _membership_discount(user_id)
 
     analytics.log_event(user_id, call.from_user.username, "view_tier", tier["name"])
     edit_or_resend(
         call.message.chat.id, user_id, call.message.message_id,
-        _tier_detail_text(tier, is_current, invitee_discount),
-        reply_markup=keyboards.tier_detail_keyboard_dict(tier_id, has_sub, is_current),
+        _tier_detail_text(tier, is_current, discount_percent),
+        reply_markup=keyboards.tier_detail_keyboard_dict(tier_id, has_sub, is_current, discount_percent),
     )
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("tier_pay:"))
 @safe_handler(bot)
 def handle_tier_subscribe(call):
-    """
-    Вступление в сообщество на выбранный уровень. Решение от созвона
-    13.08: оплата идёт ПРЯМО В TELEGRAM через ЮKassa (send_invoice),
-    а не через сайт — в корзину членство не кладётся и checkout_url
-    сайта здесь больше не участвует.
-    """
+    """Выставляет в Telegram счёт за годовое членство."""
     tier_id = int(call.data.split(":")[1])
     tier = subscription_tiers.get_tier(tier_id)
     if not tier:
@@ -1040,7 +860,7 @@ def handle_tier_subscribe(call):
         show_content(
             call.message.chat.id, user_id,
             f"{_shield} <b>Вступление в сообщество временно недоступно.</b>\n\n"
-            "Приём платежей ещё настраивается (ждём токен ЮKassa). "
+            "Приём платежей ещё настраивается. "
             "Загляни позже или напиши в поддержку.",
             parse_mode="HTML",
         )
@@ -1048,13 +868,11 @@ def handle_tier_subscribe(call):
 
     safe_answer_callback_query(call.id)
 
-    # Запоминаем выбор — та же логика, что и раньше: если что-то пойдёт не
-    # так между выставлением счёта и оплатой, у нас есть след, какой
-    # уровень выбирал пользователь.
+    # Сохраняем выбранный тариф перед выставлением счёта.
     subscriptions_db.record_pending_subscription(user_id, tier_id)
 
     # Скидка 20% приглашённому на первое годовое членство (из Excel).
-    discount = referrals_db.INVITEE_DISCOUNT_PERCENT if referrals_db.has_pending_invitee_discount(user_id) else 0
+    discount = _membership_discount(user_id)
 
     sent = payments.send_membership_invoice(
         bot, call.message.chat.id, user_id, tier, discount_percent=discount,
@@ -1075,188 +893,78 @@ def handle_tier_subscribe(call):
 
 @bot.pre_checkout_query_handler(func=lambda query: True)
 def handle_pre_checkout_query(pre_checkout_query):
-    """
-    Telegram спрашивает "точно ли можно провести оплату" ПЕРЕД тем, как
-    показать пользователю ввод карты — по правилам Telegram Payments
-    ОБЯЗАТЕЛЬНО ответить в течение 10 секунд, иначе Telegram сам отменит
-    операцию. Пока просто подтверждаем всегда — более сложная проверка
-    (например, что счёт ещё актуален) может понадобиться позже.
-    """
-    try:
+    telegram_id = pre_checkout_query.from_user.id
+    invoice = payments.validate_invoice(pre_checkout_query, telegram_id)
+    if invoice and invoice["is_upgrade"]:
+        current_tier = subscriptions_db.get_active_tier_id(telegram_id)
+        if current_tier is None or (
+            subscription_tiers.tier_rank(invoice["tier_id"]) <= subscription_tiers.tier_rank(current_tier)
+        ):
+            invoice = None
+
+    if invoice and not invoice["telegram_charge_id"]:
         bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
-    except Exception:
-        logger.exception("Не удалось ответить на pre_checkout_query")
+    else:
+        bot.answer_pre_checkout_query(
+            pre_checkout_query.id, ok=False,
+            error_message="Счёт недействителен. Вернись в меню и запроси новый счёт.",
+        )
 
 
 @bot.message_handler(content_types=["successful_payment"])
-@safe_handler(bot, require_consent=False)
+@safe_handler(bot, require_consent=False, rate_limit=False)
 def handle_successful_payment(message):
-    """
-    Оплата прошла — Telegram прислал обычное сообщение с полем
-    successful_payment. Payload (см. payments.py) говорит, что именно
-    оплачено — обычное вступление в сообщество, или доплата за смену
-    тарифа (у них разная логика активации, см. ветки ниже).
-    """
-    payload = message.successful_payment.invoice_payload
+    """Применяет подтверждённую оплату ранее выставленного счёта."""
+    payment = message.successful_payment
+    telegram_id = message.from_user.id
+    payment_id = payment.telegram_payment_charge_id
+    provider_id = payment.provider_payment_charge_id
+    if not payment_id:
+        logger.error("Подтверждённый платёж Telegram без идентификатора списания")
+        return
+    invoice = payments.validate_invoice(payment, telegram_id)
+    if invoice is None or not provider_id or not subscriptions_db.apply_telegram_payment(invoice, payment_id, provider_id):
+        if subscriptions_db.record_telegram_payment_for_review(
+            payment_id, provider_id or "", payment.invoice_payload, telegram_id,
+            payment.total_amount, payment.currency,
+        ):
+            logger.warning("Подтверждённый платёж Telegram сохранён для ручной сверки: charge_id=%s", payment_id)
+        return
 
-    # Сначала проверяем — это доплата за смену тарифа?
-    switch_parsed = payments.parse_tier_switch_payload(payload)
-    if switch_parsed:
-        telegram_id, new_tier_id = switch_parsed
-        new_tier = subscription_tiers.get_tier(new_tier_id)
-        new_tier_name = new_tier["name"] if new_tier else "Сообщество"
-
-        # ВАЖНО: change_tier, а НЕ activate_subscription — смена тарифа
-        # сохраняет прежнюю дату окончания, не сбрасывает её заново.
-        subscriptions_db.change_tier(telegram_id, new_tier_id, new_tier_name)
-        analytics.log_event(telegram_id, message.from_user.username, "tier_switch_paid", new_tier_name)
-
-        # Сообщаем сайту о смене уровня — от этого зависит скидка на паки
-        # и бесплатная доставка (см. subscription_doc.pdf).
-        sub_after_switch = subscriptions_db.get_subscription(telegram_id)
-        oath_sync.send_level_changed(
-            telegram_id=telegram_id,
-            new_tier_id=new_tier_id,
-            subscription_id=sub_after_switch["subscription_id"],
-            revision=subscriptions_db.bump_revision(telegram_id),
-            starts_at=sub_after_switch["started_at"],
-            expires_at=sub_after_switch["expires_at"],
-            payment_id=payload,
-        )
+    tier_id = invoice["tier_id"]
+    tier_name = subscription_tiers.get_tier(tier_id)["name"]
+    if invoice["is_upgrade"]:
+        analytics.log_event(telegram_id, message.from_user.username, "tier_switch_paid", tier_name)
 
         _diamond = f'<tg-emoji emoji-id="{emoji_ids.DIAMOND}">💎</tg-emoji>'
         bot.send_message(
             message.chat.id,
-            f"{_diamond} <b>Тариф изменён на «{new_tier_name}»!</b>\n\n"
-            f"Дата окончания членства не поменялась — новые привилегии "
-            f"действуют сразу.",
+            f"{_diamond} <b>Тариф изменён на «{tier_name}»!</b>\n\n"
+            f"Срок членства прежний. Новые привилегии уже действуют.",
             parse_mode="HTML",
         )
         return
 
-    # Иначе — обычное вступление (новое членство).
-    parsed = payments.parse_membership_payload(payload)
-    if not parsed:
-        logger.error("Не удалось разобрать payload успешного платежа: %r", payload)
-        return
-
-    telegram_id, tier_id = parsed
-    subscriptions_db.record_pending_subscription(telegram_id, tier_id)
-    subscriptions_db.activate_subscription(telegram_id, tier_id=tier_id)
     analytics.log_event(telegram_id, message.from_user.username, "membership_paid", str(tier_id))
-
-    # Сообщаем сайту об активации — от этого зависит скидка на паки и
-    # бесплатная доставка (см. subscription_doc.pdf).
-    sub = subscriptions_db.get_subscription(telegram_id)
-    oath_sync.send_activated(
-        telegram_id=telegram_id,
-        tier_id=tier_id,
-        subscription_id=sub["subscription_id"],
-        revision=subscriptions_db.bump_revision(telegram_id),
-        starts_at=sub["started_at"],
-        expires_at=sub["expires_at"],
-        payment_id=payload,
-    )
-
-    tier = subscription_tiers.get_tier(tier_id)
-    tier_name = tier["name"] if tier else "Сообщество"
 
     _diamond = f'<tg-emoji emoji-id="{emoji_ids.DIAMOND}">💎</tg-emoji>'
     bot.send_message(
         message.chat.id,
         f"{_diamond} <b>Добро пожаловать в сообщество!</b>\n\n"
-        f"Уровень «{tier_name}» активирован. Загляни в раздел «Сообщество», "
-        f"чтобы посмотреть детали.",
+        f"Твой уровень: «{tier_name}». Подробности в разделе «Сообщество».",
         parse_mode="HTML",
     )
 
-    # Доступ в канал/чат — сразу, не дожидаясь фоновой сверки (см. run.py).
+    # Выдаём доступ сразу. Фоновая сверка служит запасным путём.
     order_access.grant_access(bot, telegram_id)
 
-    # Реферальная конверсия. ВАЖНО: не переиспользуем webhooks._handle_
-    # referral_conversion напрямую — тот модуль рассчитан на отдельный
-    # процесс gunicorn/wsgi.py со своим лёгким notifier_bot (см. wsgi.py,
-    # там объяснено, почему). Этот обработчик живёт в основном
-    # процессе поллинга — используем свой bot и дублируем небольшую
-    # логику уведомления, вместо того чтобы тянуть кросс-процессный
-    # импорт, который не будет работать корректно.
-    _notify_referral_conversion(telegram_id)
-
-
-def _notify_referral_conversion(telegram_id: int):
-    """
-    Засчитывает реферальную конверсию и уведомляет пригласившего — аналог
-    _handle_referral_conversion из webhooks.py, но использует основной
-    bot (polling), не тот, что в вебхуках (см. комментарий выше).
-    """
-    result = referrals_db.mark_converted(telegram_id)
-    if not result:
-        return
-
-    _diamond = f'<tg-emoji emoji-id="{emoji_ids.DIAMOND}">💎</tg-emoji>'
-    _sword = f'<tg-emoji emoji-id="{emoji_ids.SWORD}">⚔️</tg-emoji>'
-
-    referrer_id = result["referrer_id"]
-    count = result["converted_count"]
-
-    text = (
-        f"{_sword} <b>Твой соратник вступил в сообщество!</b>\n\n"
-        f"Всего по твоим приглашениям вступили: <b>{count}</b>."
-    )
-    if result["milestone_reached"]:
-        reward = result["reward"] or {}
-        extra_days = reward.get("extra_days", 0)
-        merch_gift = reward.get("merch_gift")
-        text += f"\n\n{_diamond} <b>Ты достиг ступени {result['milestone_reached']}!</b>"
-        if extra_days:
-            new_expires = subscriptions_db.extend_subscription(referrer_id, extra_days)
-            if new_expires:
-                months = extra_days // 30
-                text += f"\nЧленство продлено на {months} мес. — теперь действует до {new_expires[:10]}."
-
-                # Сообщаем сайту о продлении — иначе он будет думать, что
-                # присяга истекает раньше, чем на самом деле.
-                sub = subscriptions_db.get_subscription(referrer_id)
-                if sub:
-                    oath_sync.send_renewed(
-                        telegram_id=referrer_id,
-                        tier_id=sub["tier_id"],
-                        subscription_id=sub["subscription_id"],
-                        revision=subscriptions_db.bump_revision(referrer_id),
-                        starts_at=sub["started_at"],
-                        expires_at=sub["expires_at"],
-                        payment_id=f"referral-milestone-{result['milestone_reached']}",
-                    )
-        if merch_gift:
-            text += f"\n🎁 Тебе полагается: {merch_gift} — свяжемся с тобой отдельно."
-
-    try:
-        bot.send_message(referrer_id, text, parse_mode="HTML")
-    except Exception:
-        logger.warning("Не удалось уведомить пригласившего telegram_id=%s о конверсии", referrer_id)
-
-    logger.info(
-        "Реферал конвертирован (оплата через Telegram Payments): invitee=%s referrer=%s всего=%s",
-        telegram_id, referrer_id, count,
-    )
+    apply_referral_reward(telegram_id, bot.send_message)
 
 
 @bot.callback_query_handler(func=lambda c: c.data.startswith("tier_switch:"))
 @safe_handler(bot)
 def handle_tier_switch(call):
-    """
-    Смена тарифа в рамках уже активного членства.
-
-    АПГРЕЙД (переход на более дорогой уровень) — реализован: доплачиваем
-    разницу пропорционально оставшимся дням, прежний срок действия
-    сохраняется (не сбрасывается, как при новом вступлении).
-
-    ДАУНГРЕЙД (переход на более дешёвый уровень) — пока НЕ автоматизирован:
-    это означало бы частичный возврат денег, а у нас нет ни решённой
-    механики возвратов, ни возможности протестировать реальный возврат
-    через ЮKassa без боевого доступа. Честно отправляем в поддержку,
-    а не делаем вид, что это работает.
-    """
+    """Повышает тариф с доплатой за оставшийся срок. Понижение обрабатывает поддержка."""
     new_tier_id = int(call.data.split(":")[1])
     new_tier = subscription_tiers.get_tier(new_tier_id)
     if not new_tier:
@@ -1276,7 +984,7 @@ def handle_tier_switch(call):
     if new_rank <= current_rank:
         safe_answer_callback_query(
             call.id,
-            "Понижение тарифа пока настраивается — напиши в поддержку, поможем вручную",
+            "Понижение тарифа пока недоступно в боте. Напиши в поддержку, поможем.",
             show_alert=True,
         )
         return
@@ -1287,7 +995,7 @@ def handle_tier_switch(call):
         show_content(
             call.message.chat.id, user_id,
             f"{_shield} <b>Смена тарифа временно недоступна.</b>\n\n"
-            "Приём платежей ещё настраивается (ждём токен ЮKassa). "
+            "Приём платежей ещё настраивается. "
             "Загляни позже или напиши в поддержку.",
             parse_mode="HTML",
         )
@@ -1297,24 +1005,21 @@ def handle_tier_switch(call):
     expires_at = datetime.fromisoformat(sub["expires_at"])
     remaining_days = max(0, (expires_at - datetime.now(expires_at.tzinfo)).days)
 
-    # Доплата = разница в годовой цене, пропорционально оставшимся дням
-    # членства. Округляем до рубля — копейки в счёте никому не нужны.
+    # Доплата пропорциональна оставшемуся сроку и округляется до рублей.
     price_diff_per_year = new_tier["price_year"] - current_tier["price_year"]
     prorated_price = round(price_diff_per_year * remaining_days / 365)
 
     safe_answer_callback_query(call.id)
 
     if prorated_price <= 0:
-        # Дней осталось так мало, что доплата вышла бы нулевой или
-        # отрицательной — не имеет смысла выставлять счёт на 0 ₽,
-        # меняем тариф сразу и бесплатно.
+        # При нулевой доплате меняем тариф без счёта.
         subscriptions_db.change_tier(user_id, new_tier_id, new_tier["name"])
         analytics.log_event(user_id, call.from_user.username, "tier_switched_free", new_tier["name"])
         _diamond = f'<tg-emoji emoji-id="{emoji_ids.DIAMOND}">💎</tg-emoji>'
         show_content(
             call.message.chat.id, user_id,
-            f"{_diamond} <b>Тариф изменён на «{new_tier['name']}»</b> — "
-            f"осталось слишком мало дней до конца членства, доплата не потребовалась.",
+            f"{_diamond} <b>Тариф изменён на «{new_tier['name']}»</b>. "
+            f"До конца членства осталось мало дней, поэтому доплаты нет.",
             parse_mode="HTML",
         )
         return
@@ -1337,15 +1042,11 @@ def handle_tier_switch(call):
 @bot.callback_query_handler(func=lambda c: c.data == "my_subscription")
 @safe_handler(bot)
 def handle_my_subscription(call):
-    """Экран текущего членства — что активно, до какой даты, что даёт."""
+    """Показывает срок, статус и условия текущего членства."""
     user_id = call.from_user.id
     sub = subscriptions_db.get_subscription(user_id)
 
-    # ВАЖНО: has_active_subscription() возвращает False и во время
-    # заморозки (доступ приостановлен по задумке) — но экран "Моя
-    # членство" должен показываться и в этом случае, просто со статусом
-    # "на паузе", а не говорить пользователю, что членства нет вообще.
-    # Поэтому здесь проверяем именно срок действия, а не has_active_subscription.
+    # Экран членства доступен и во время заморозки.
     expires_at = None
     if sub and sub.get("expires_at"):
         try:
@@ -1377,8 +1078,7 @@ def handle_my_subscription(call):
         frozen_until = _format_date(sub.get("frozen_until"))
         lines.append(
             f"\n{_drop} <b>Присяга на паузе до {frozen_until}.</b>\n"
-            f"Доступ приостановлен, но дата окончания сдвинута — оплаченное "
-            f"время не потеряно."
+            f"Доступ на паузе. Срок членства продлён на время паузы."
         )
 
     if started:
@@ -1389,7 +1089,8 @@ def handle_my_subscription(call):
     if tier:
         lines += [
             "",
-            f"{_diamond} Скидка на Военные Сундуки: <b>{int(tier['pack_discount'] * 100)}%</b>",
+            f"{_diamond} Дополнительная скидка на Военные Сундуки: "
+            f"<b>{int(tier['pack_discount'] * 100)}% от розничной суммы</b>",
             f"{_scroll} {tier['content']}",
         ]
         if tier["trainer"]:
@@ -1420,7 +1121,7 @@ def handle_freeze_prompt(call):
         call.message.chat.id, user_id, call.message.message_id,
         f"{_drop} <b>На сколько дней приостановить участие в сообществе?</b>\n\n"
         "Доступ будет приостановлен на выбранный срок, а дата окончания "
-        "членства сдвинется на столько же дней вперёд — оплаченное время "
+        "членства сдвинется на столько же дней вперёд. Оплаченное время "
         "не потеряется. Максимум 30 дней.",
         reply_markup=keyboards.freeze_options_keyboard_dict(),
     )
@@ -1429,7 +1130,7 @@ def handle_freeze_prompt(call):
 @bot.callback_query_handler(func=lambda c: c.data.startswith("freeze_do:"))
 @safe_handler(bot)
 def handle_freeze_do(call):
-    """Реально приостанавливает участие в сообществе на выбранный срок."""
+    """Замораживает членство на выбранный срок."""
     days = int(call.data.split(":")[1])
     user_id = call.from_user.id
 
@@ -1448,8 +1149,7 @@ def handle_freeze_do(call):
     safe_answer_callback_query(call.id, "Присяга заморожена ❄")
     analytics.log_event(user_id, call.from_user.username, "subscription_frozen", f"{days} дней")
 
-    # Сообщаем сайту о заморозке — во время неё скидка и бесплатная
-    # доставка не должны применяться (см. subscription_doc.pdf, п.6).
+    # Сайт использует даты заморозки при расчёте скидки и доставки.
     sub = subscriptions_db.get_subscription(user_id)
     oath_sync.send_freeze_update(
         telegram_id=user_id,
@@ -1474,11 +1174,7 @@ def handle_freeze_do(call):
     )
 
 
-# ---------- Пак №4: бесплатный ежемесячный набор для участников сообщества ----------
-# Из ТЗ по подпискам: "уникальный, отдельно не продаётся, состав меняется
-# каждый месяц". Бот НЕ занимается физической отправкой — только честно
-# фиксирует, кто имеет право и кто уже забрал в этом месяце, и уведомляет
-# админа о каждом заборе, чтобы было видно, кому готовить посылку.
+# ---------- Пак №4 ----------
 
 
 def _pack4_text(comp: dict | None, already_claimed: bool) -> str:
@@ -1489,22 +1185,22 @@ def _pack4_text(comp: dict | None, already_claimed: bool) -> str:
 
     if not comp:
         return (
-            f"{_shield} <b>Пак №4 — бесплатный подарок участникам сообщества</b>\n\n"
-            f"{_scroll} Состав этого месяца ещё не объявлен — загляни чуть позже."
+            f"{_shield} <b>Пак №4: бесплатный подарок участникам сообщества</b>\n\n"
+            f"{_scroll} Состав на этот месяц ещё не объявлен. Загляни позже."
         )
 
     lines = [
-        f"{_shield} <b>Пак №4 — бесплатный подарок участникам сообщества</b>\n",
+        f"{_shield} <b>Пак №4: бесплатный подарок участникам сообщества</b>\n",
         f"{_scroll} <b>Состав этого месяца:</b>",
     ]
     for item in comp["items"]:
-        lines.append(f"{_sword} {item['name']} <i>({item['brand']})</i> — {item['price']} ₽")
+        lines.append(f"{_sword} {item['name']} <i>({item['brand']})</i>: {item['price']} ₽")
 
     if comp.get("gift"):
         lines.append(f"\n{_diamond} <b>Плюс:</b> {comp['gift']}")
 
     if already_claimed:
-        lines.append(f"\n{_diamond} <i>Ты уже забрал этот пак в этом месяце — увидимся в следующем!</i>")
+        lines.append(f"\n{_diamond} <i>Ты уже забрал пак. Следующий будет в новом месяце.</i>")
 
     return "\n".join(lines)
 
@@ -1512,7 +1208,7 @@ def _pack4_text(comp: dict | None, already_claimed: bool) -> str:
 @bot.callback_query_handler(func=lambda c: c.data == "pack4")
 @safe_handler(bot)
 def handle_pack4(call):
-    """Экран пака №4 — доступен только участникам сообщества (и не во время паузы)."""
+    """Показывает пак №4 участникам с действующим доступом."""
     user_id = call.from_user.id
     if not subscriptions_db.has_active_subscription(user_id):
         safe_answer_callback_query(call.id, "Нужно вступить в сообщество")
@@ -1532,7 +1228,7 @@ def handle_pack4(call):
 @bot.callback_query_handler(func=lambda c: c.data == "pack4_claim")
 @safe_handler(bot)
 def handle_pack4_claim(call):
-    """Забрать пак №4 — раз в месяц, без повторов."""
+    """Регистрирует получение пака №4 один раз за месяц."""
     user_id = call.from_user.id
     if not subscriptions_db.has_active_subscription(user_id):
         safe_answer_callback_query(call.id, "Нужно вступить в сообщество")
@@ -1543,7 +1239,7 @@ def handle_pack4_claim(call):
         safe_answer_callback_query(call.id, "Состав ещё не объявлен")
         return
 
-    claimed_now = pack4_db.claim(user_id)
+    claimed_now = pack4_db.claim(user_id, comp["month_key"])
     if not claimed_now:
         safe_answer_callback_query(call.id, "Уже забрал в этом месяце")
         return
@@ -1551,11 +1247,10 @@ def handle_pack4_claim(call):
     safe_answer_callback_query(call.id, "Пак забран ⚔")
     analytics.log_event(user_id, call.from_user.username, "pack4_claimed", comp["month_key"])
 
-    # Бот не отправляет физически — просто честно сообщает админу, кому
-    # готовить посылку, вместе с контактом, чтобы можно было связаться.
+    # Заявка уходит администратору, который отправляет пак.
     if ADMIN_CHAT_ID:
         user = call.from_user
-        full_name = " ".join(filter(None, [user.first_name, user.last_name])) or "—"
+        full_name = " ".join(filter(None, [user.first_name, user.last_name])) or "-"
         username_part = f"@{user.username}" if user.username else "(без username)"
         try:
             bot.send_message(
@@ -1573,13 +1268,22 @@ def handle_pack4_claim(call):
     )
 
 
+def _is_private_admin(message) -> bool:
+    return bool(
+        ADMIN_CHAT_ID
+        and message.chat.type == "private"
+        and message.from_user is not None
+        and message.chat.id == message.from_user.id == int(ADMIN_CHAT_ID)
+    )
+
+
 @bot.message_handler(commands=["stats"])
 @safe_handler(bot, require_consent=False)
 def handle_stats(message):
-    """Статистика бота — только для администратора. Свой аналог 'monthly users', который считаем сами."""
-    delete_user_message(message)
-    if not ADMIN_CHAT_ID or message.from_user.id != int(ADMIN_CHAT_ID):
+    """Показывает статистику в личном чате администратора."""
+    if not _is_private_admin(message):
         return
+    delete_user_message(message)
 
     total_users = consent_db.count_users()
     order_stats = orders_db.get_stats()
@@ -1603,20 +1307,15 @@ def handle_stats(message):
 @bot.message_handler(commands=["setpack4"])
 @safe_handler(bot, require_consent=False)
 def handle_setpack4_command(message):
-    """
-    Только для администратора — запускает ввод состава пака №4 на текущий
-    месяц. Простой текстовый формат вместо веб-панели: одна позиция на
-    строку "Название | Бренд | Цена", последняя строка опционально
-    "Подарок: текст".
-    """
+    """Просит администратора прислать состав пака №4 на текущий месяц."""
+    if not _is_private_admin(message):
+        return
     delete_user_message(message)
-    if not ADMIN_CHAT_ID or message.from_user.id != int(ADMIN_CHAT_ID):
-        return  # тихо игнорируем — не администратор
 
     state.set_awaiting_pack4_setup(message.from_user.id)
     bot.send_message(
         message.chat.id,
-        "🛡 Пришли состав пака №4 на этот месяц — по одной позиции на строку:\n\n"
+        "🛡 Пришли состав пака №4 на этот месяц. По одной позиции на строку:\n\n"
         "<code>Название | Бренд | Цена</code>\n\n"
         "Последней строкой (не обязательно) можно добавить:\n"
         "<code>Подарок: текст бонуса</code>\n\n"
@@ -1624,17 +1323,13 @@ def handle_setpack4_command(message):
         "<code>NOW Foods Vitamin C 1000mg | NOW Foods | 890\n"
         "Trec Nutrition BCAA | Trec | 1200\n"
         "Подарок: стикер набора этого месяца</code>\n\n"
-        "Чтобы отменить — /cancel_tech.",
+        "Отмена: /cancel_tech.",
         parse_mode="HTML",
     )
 
 
 def _parse_pack4_input(text: str) -> tuple[list[dict], str | None, list[str]]:
-    """
-    Разбирает текст админа в список позиций + опциональный подарок.
-    Возвращает (items, gift, errors) — errors непустой, если что-то
-    не распозналось (тогда состав НЕ сохраняем, просим исправить).
-    """
+    """Разбирает строки состава и подарка. Возвращает позиции, подарок и ошибки."""
     items = []
     gift = None
     errors = []
@@ -1662,20 +1357,20 @@ def _parse_pack4_input(text: str) -> tuple[list[dict], str | None, list[str]]:
         items.append({"name": name, "brand": brand, "price": price})
 
     if not items and not errors:
-        errors.append("Не нашёл ни одной позиции — пусто.")
+        errors.append("В списке нет ни одной позиции.")
 
     return items, gift, errors
 
 
 @bot.message_handler(
-    func=lambda m: state.is_awaiting_pack4_setup(m.from_user.id) and m.text not in MENU_BUTTON_TEXTS,
+    func=lambda m: _is_private_admin(m) and state.is_awaiting_pack4_setup(m.from_user.id)
+    and m.text not in MENU_BUTTON_TEXTS,
     content_types=["text"],
 )
 @safe_handler(bot, require_consent=False)
 def handle_pack4_setup_input(message):
     """Парсит и сохраняет присланный админом состав пака №4."""
     user_id = message.from_user.id
-    state.clear_awaiting_pack4_setup(user_id)
     delete_user_message(message)
 
     items, gift, errors = _parse_pack4_input(message.text)
@@ -1687,12 +1382,14 @@ def handle_pack4_setup_input(message):
             f"⚠️ Не смог разобрать состав:\n\n{error_text}\n\n"
             f"Попробуй ещё раз командой /setpack4.",
         )
+        state.clear_awaiting_pack4_setup(user_id)
         return
 
     pack4_db.set_composition(items, gift=gift)
+    state.clear_awaiting_pack4_setup(user_id)
     analytics.log_event(user_id, message.from_user.username, "pack4_composition_set", f"{len(items)} позиций")
 
-    lines_preview = "\n".join(f"• {i['name']} ({i['brand']}) — {i['price']} ₽" for i in items)
+    lines_preview = "\n".join(f"• {i['name']} ({i['brand']}): {i['price']} ₽" for i in items)
     gift_line = f"\nПодарок: {gift}" if gift else ""
     bot.send_message(
         message.chat.id,
@@ -1725,11 +1422,7 @@ def handle_settings_button(message):
 @bot.callback_query_handler(func=lambda c: c.data == "settings:consent")
 @safe_handler(bot)
 def handle_settings_consent(call):
-    """
-    Показывает текст согласия, которое пользователь уже принял — на случай
-    споров ("покажи, на что я соглашался") это должно быть доступно
-    в любой момент, а не только в момент самого первого /start.
-    """
+    """Показывает текст согласия на обработку персональных данных."""
     safe_answer_callback_query(call.id)
     edit_or_resend(
         call.message.chat.id, call.from_user.id, call.message.message_id, CONSENT_TEXT,
@@ -1740,7 +1433,7 @@ def handle_settings_consent(call):
 @bot.callback_query_handler(func=lambda c: c.data == "settings:revoke_confirm")
 @safe_handler(bot)
 def handle_settings_revoke_confirm(call):
-    """Промежуточный шаг — не отзываем по одному тапу, сначала подтверждение."""
+    """Запрашивает подтверждение перед отзывом согласия."""
     safe_answer_callback_query(call.id)
     _shield = f'<tg-emoji emoji-id="{emoji_ids.SHIELD}">🛡</tg-emoji>'
     edit_or_resend(
@@ -1755,17 +1448,9 @@ def handle_settings_revoke_confirm(call):
 @bot.callback_query_handler(func=lambda c: c.data == "settings:revoke_do")
 @safe_handler(bot)
 def handle_settings_revoke_do(call):
-    """
-    Реально отзывает согласие. С этого момента safe_handler блокирует
-    ВСЕ разделы бота для этого пользователя, кроме /start — там ему
-    заново предложат принять условия (см. consent_db.has_consent и
-    errors.safe_handler).
-    """
+    """Отзывает согласие. Повторно принять условия можно через /start."""
     user_id = call.from_user.id
     consent_db.revoke_consent(user_id)
-    # Чтобы следующий /start прислал СВЕЖЕЕ сообщение с кнопкой "Принимаю",
-    # а не сослался на старое (там кнопка уже убрана после первого принятия).
-    state.clear_consent_message(user_id)
     analytics.log_event(user_id, call.from_user.username, "consent_revoked")
     safe_answer_callback_query(call.id, "Согласие отозвано")
 
@@ -1798,20 +1483,15 @@ def handle_settings_support(call):
     _pencil = f'<tg-emoji emoji-id="{emoji_ids.PENCIL}">📝</tg-emoji>'
     edit_or_resend(
         call.message.chat.id, call.from_user.id, call.message.message_id,
-        f"{_pencil} Опиши свой вопрос ОДНИМ сообщением — я передам его администратору "
-        f"напрямую, вместе с твоим Telegram-ником.\n\n"
-        f"Чтобы отменить отправку — введи команду /cancel_tech.",
+        f"{_pencil} Напиши вопрос одним сообщением. Передам его администратору вместе с твоим именем пользователя в Telegram.\n\n"
+        f"Отмена: /cancel_tech.",
     )
 
 
 @bot.message_handler(commands=["cancel_tech"])
 @safe_handler(bot)
 def handle_cancel_tech(message):
-    """
-    Отмена ожидающего вопроса в поддержку. Работает только если пользователь
-    уже нажимал 'Поддержка' и сейчас должен был писать вопрос — в остальных
-    случаях просто говорит, что отменять нечего.
-    """
+    """Отменяет ввод вопроса в поддержку или состава пака №4."""
     user_id = message.from_user.id
     delete_user_message(message)
 
@@ -1829,19 +1509,14 @@ def handle_cancel_tech(message):
         show_content(
             message.chat.id,
             user_id,
-            "Нет активной отправки в поддержку — отменять нечего.",
+            "Сейчас нет вопроса, который можно отменить.",
         )
 
 
 @bot.callback_query_handler(func=lambda c: c.data == "settings:exit")
 @safe_handler(bot)
 def handle_settings_exit(call):
-    """
-    Выход из настроек — просто удаляем сообщение с настройками, так же
-    как это делают другие "экраны" при переходе. Клавиатура внизу
-    (основное меню) не затрагивается, потому что она живёт в отдельном
-    сообщении.
-    """
+    """Закрывает экран настроек, сохраняя нижнее меню."""
     safe_answer_callback_query(call.id)
     try:
         bot.delete_message(call.message.chat.id, call.message.message_id)
@@ -1861,17 +1536,13 @@ def handle_settings_exit(call):
 )
 @safe_handler(bot)
 def handle_support_message(message):
-    """
-    Пересылает вопрос пользователя администратору. Администратор отвечает
-    ОБЫЧНЫМ Reply на пересланное сообщение в Telegram — ответ автоматически
-    уходит нужному пользователю (см. handle_admin_reply ниже).
-    """
+    """Передаёт вопрос администратору и сохраняет связь для ответа."""
     user_id = message.from_user.id
     state.clear_awaiting_support(user_id)
     delete_user_message(message)
 
     user = message.from_user
-    full_name = " ".join(filter(None, [user.first_name, user.last_name])) or "—"
+    full_name = " ".join(filter(None, [user.first_name, user.last_name])) or "-"
     username_part = f"@{user.username}" if user.username else "(без username)"
 
     admin_text = (
@@ -1879,8 +1550,7 @@ def handle_support_message(message):
         f"От: {full_name} {username_part}\n"
         f"user_id: {user_id}\n\n"
         f"Сообщение:\n{message.text}\n\n"
-        f"Чтобы ответить — сделай Reply прямо на это сообщение, текст ответа "
-        f"уйдёт пользователю автоматически."
+        f"Ответь на это сообщение в Telegram. Бот передаст ответ пользователю."
     )
 
     sent_ok = False
@@ -1892,22 +1562,22 @@ def handle_support_message(message):
         except Exception:
             logger.exception("Не удалось переслать вопрос в поддержку администратору")
 
-    analytics.log_event(user_id, user.username, "support_question", message.text[:200])
+    analytics.log_event(user_id, user.username, "support_question")
 
     if sent_ok:
         show_content(
             message.chat.id,
             user_id,
             f'<tg-emoji emoji-id="{emoji_ids.PENCIL}">📝</tg-emoji> <b>Вопрос отправлен глашатаю.</b>\n'
-            "Как только ответят — весть придёт сюда же.",
+            "Ответ придёт в этот чат.",
             parse_mode="HTML",
         )
     else:
         show_content(
             message.chat.id,
             user_id,
-            f'<tg-emoji emoji-id="{emoji_ids.SHIELD}">🛡</tg-emoji> Не удалось передать вопрос глашатаю (техническая накладка). '
-            "Попробуй ещё раз чуть позже через раздел «Поддержка».",
+            f'<tg-emoji emoji-id="{emoji_ids.SHIELD}">🛡</tg-emoji> Не удалось передать вопрос глашатаю. '
+            "Попробуй позже через раздел «Поддержка».",
             parse_mode="HTML",
         )
 
@@ -1918,14 +1588,10 @@ def handle_support_message(message):
 )
 @safe_handler(bot, require_consent=False)
 def handle_admin_reply(message):
-    """
-    Ловит Reply администратора на пересланный вопрос поддержки и
-    автоматически отправляет текст ответа нужному пользователю.
-    Обычные (не-Reply) сообщения администратора этот обработчик не трогает.
-    """
+    """Доставляет ответ администратора на вопрос поддержки."""
     target_user_id = state.get_support_thread(message.reply_to_message.message_id)
     if not target_user_id:
-        return  # это Reply не на вопрос поддержки — игнорируем
+        return  # Ответ не связан с вопросом поддержки.
 
     try:
         bot.send_message(
@@ -1934,30 +1600,18 @@ def handle_admin_reply(message):
             parse_mode="HTML",
         )
         bot.reply_to(message, "✅ Ответ отправлен пользователю.")
-        analytics.log_event(target_user_id, None, "support_reply_sent", message.text[:200])
+        analytics.log_event(target_user_id, None, "support_reply_sent")
     except Exception as e:
-        bot.reply_to(message, f"⚠️ Не удалось отправить ответ пользователю: {e}")
+        bot.reply_to(message, redact_secrets(f"⚠️ Не удалось отправить ответ пользователю: {e}"))
         logger.exception("Не удалось доставить ответ поддержки пользователю %s", target_user_id)
 
-
-# ---------- Логирование произвольных текстовых сообщений ----------
-# Этот обработчик срабатывает ПОСЛЕДНИМ — только для текстов, которые
-# не подхвачены никаким другим обработчиком (не /start, не кнопка меню,
-# не вопрос в поддержку, не /cancel_tech). То есть если пользователь
-# просто пишет боту какой-то произвольный текст ("привет", "а как это
-# работает", ну или что-то нехорошее) — оно попадает сюда.
-# Записываем это в analytics.csv, чтобы потом можно было посмотреть,
-# что и в каких контекстах пишут пользователи. По вашим правам — это ваш
-# бот и ваши клиенты, но текст согласия про такое логирование стоит
-# обновить (см. напоминание в конце сообщения).
 
 @bot.message_handler(content_types=["text"])
 @safe_handler(bot)
 def handle_free_text(message):
     """Ловит произвольный текст, не попавший в другие обработчики."""
     user_id = message.from_user.id
-    text = message.text or ""
-    analytics.log_event(user_id, message.from_user.username, "free_text", text[:500])
+    analytics.log_event(user_id, message.from_user.username, "free_text")
     delete_user_message(message)
     show_content(
         message.chat.id,
@@ -1967,31 +1621,17 @@ def handle_free_text(message):
 
 
 def run_startup_healthcheck():
-    """
-    Настоящая диагностика сервера вместо слепого "Бот запущен" на каждый
-    рестарт. Пишет результат в консоль/лог (не в Telegram — админ смотрит
-    статус процесса в панели bothost) только при смене статуса — это
-    убирает спам в логах при чистых безобидных перезапусках.
-
-    Вызывается и из main.py (запуск для разработки), и из run.py
-    (продакшен-точка входа) — чтобы диагностика работала в обоих случаях.
-    Работает независимо от ADMIN_CHAT_ID — это чисто диагностика сервера,
-    а не уведомление конкретного человека.
-    """
+    """Запускает диагностику при старте."""
     health_check.check_and_log(BOT_TOKEN)
 
 
 if __name__ == "__main__":
-    # Регистрируем /start в системном списке команд Telegram (иконка "/"
-    # рядом с полем ввода). Это некритично — если таймаут или ошибка —
-    # бот всё равно запустится и будет работать, просто команда "/start"
-    # просто не будет видна в выпадающем списке помощников. Логирование
-    # ошибки достаточно.
+    # Ошибка регистрации /start в меню Telegram не мешает запуску polling.
     try:
         bot.set_my_commands([types.BotCommand("start", "Запустить бота / открыть меню")])
     except Exception as e:
         logger.warning("Не удалось зарегистрировать /start в Telegram: %s", e)
-        print(f"⚠️ Не удалось зарегистрировать /start: {e}")
+        print(redact_secrets(f"⚠️ Не удалось зарегистрировать /start: {e}"))
         print("   Бот всё равно запустится, просто команда не будет видна в '/' меню.")
 
     run_startup_healthcheck()
@@ -1999,7 +1639,7 @@ if __name__ == "__main__":
 
     if not ADMIN_CHAT_ID:
         print(
-            "ℹ️ ADMIN_CHAT_ID не задан в .env — уведомления об ошибках и пересылка "
+            "ℹ️ В .env не задан ADMIN_CHAT_ID. Уведомления об ошибках и пересылка "
             "вопросов из поддержки работать не будут (это не связано с проверкой "
             "состояния сервера выше)."
         )
@@ -2015,4 +1655,4 @@ if __name__ == "__main__":
     except Exception as e:
         logger.exception("Бот упал с необработанным исключением")
         notify_admin(bot, f"🔥 Бот полностью упал и остановился:\n{type(e).__name__}: {e}")
-        raise
+        raise SystemExit(1) from None
