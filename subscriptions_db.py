@@ -37,27 +37,13 @@ def _init_db():
             )
             """
         )
-        # Добавляем недостающие столбцы в базы прежних версий.
-        try:
-            conn.execute("ALTER TABLE subscriptions ADD COLUMN frozen_until TEXT")
-        except sqlite3.OperationalError:
-            pass
-        try:
-            conn.execute("ALTER TABLE subscriptions ADD COLUMN access_granted INTEGER NOT NULL DEFAULT 0")
-        except sqlite3.OperationalError:
-            pass
-        try:
-            conn.execute("ALTER TABLE subscriptions ADD COLUMN frozen_from TEXT")
-        except sqlite3.OperationalError:
-            pass
-        try:
-            conn.execute("ALTER TABLE subscriptions ADD COLUMN subscription_id TEXT")
-        except sqlite3.OperationalError:
-            pass
-        try:
-            conn.execute("ALTER TABLE subscriptions ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
-        except sqlite3.OperationalError:
-            pass
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(subscriptions)")}
+        for name, declaration in (
+            ("frozen_until", "TEXT"), ("access_granted", "INTEGER NOT NULL DEFAULT 0"),
+            ("frozen_from", "TEXT"), ("subscription_id", "TEXT"), ("revision", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE subscriptions ADD COLUMN {name} {declaration}")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS pending_subscriptions (
@@ -95,6 +81,10 @@ def _init_db():
                 """
             )
             conn.execute("DROP TABLE paid_site_subscriptions_integer")
+        columns = {r["name"] for r in conn.execute("PRAGMA table_info(paid_site_subscriptions)")}
+        for name in ("telegram_id", "tier_id", "amount_kopeks"):
+            if name not in columns:
+                conn.execute(f"ALTER TABLE paid_site_subscriptions ADD COLUMN {name} INTEGER")
         conn.execute(
             """
             INSERT OR IGNORE INTO paid_site_subscriptions (order_id)
@@ -267,7 +257,16 @@ def _activate_subscription(conn: sqlite3.Connection, telegram_id: int,
     tier_name = tier["name"] if tier else "Неизвестный уровень"
 
     now = _now()
-    expires = now + timedelta(days=SUBSCRIPTION_DAYS)
+    previous = conn.execute(
+        "SELECT started_at, expires_at FROM subscriptions WHERE telegram_id = ? AND tier_id = ? AND status = 'active'",
+        (telegram_id, tier_id),
+    ).fetchone()
+    started = now.isoformat()
+    base = now
+    if previous and datetime.fromisoformat(previous["expires_at"]) > now:
+        started = previous["started_at"]
+        base = datetime.fromisoformat(previous["expires_at"])
+    expires = base + timedelta(days=SUBSCRIPTION_DAYS)
 
     # Сохраняем постоянный subscription_id при повторной активации.
     conn.execute(
@@ -283,7 +282,7 @@ def _activate_subscription(conn: sqlite3.Connection, telegram_id: int,
                 expires_at = excluded.expires_at,
                 subscription_id = COALESCE(NULLIF(subscriptions.subscription_id, ''), excluded.subscription_id)
         """,
-        (telegram_id, tier_id, tier_name, site_order_id, now.isoformat(), expires.isoformat(), f"sub-{telegram_id}"),
+        (telegram_id, tier_id, tier_name, site_order_id, started, expires.isoformat(), f"sub-{telegram_id}"),
     )
     logger.info(
         "Подписка активирована: telegram_id=%s уровень=%s до %s",
@@ -291,21 +290,40 @@ def _activate_subscription(conn: sqlite3.Connection, telegram_id: int,
     )
 
 
-def apply_site_subscription_payment(order_id: int, telegram_id: int, tier_id: int | None) -> str:
+def apply_site_subscription_payment(order_id: int, telegram_id: int, tier_id: int | None,
+                                    amount_kopeks: int) -> str:
+    import referrals_db
     import subscription_tiers
 
     with _connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        inserted = conn.execute(
-            "INSERT INTO paid_site_subscriptions (order_id) VALUES (?) ON CONFLICT DO NOTHING",
+        previous = conn.execute(
+            "SELECT telegram_id, tier_id, amount_kopeks FROM paid_site_subscriptions WHERE order_id = ?",
             (str(order_id),),
-        )
-        if not inserted.rowcount:
+        ).fetchone()
+        if previous:
+            if previous["telegram_id"] is not None and (
+                previous["telegram_id"] != telegram_id or previous["amount_kopeks"] != amount_kopeks
+                or (tier_id is not None and previous["tier_id"] != tier_id)
+            ):
+                return "conflict"
             return "duplicate"
         chosen_tier = _pending_tier_id(conn, telegram_id) if tier_id is None else tier_id
-        if not subscription_tiers.get_tier(chosen_tier):
+        tier = subscription_tiers.get_tier(chosen_tier)
+        if not tier:
             conn.rollback()
             return "invalid"
+        if amount_kopeks != subscription_tiers.membership_price(tier) * 100:
+            discounted = subscription_tiers.membership_price(tier, referrals_db.INVITEE_DISCOUNT_PERCENT)
+            if (amount_kopeks != discounted * 100
+                    or conn.execute("SELECT 1 FROM subscriptions WHERE telegram_id = ?", (telegram_id,)).fetchone()
+                    or not referrals_db.has_pending_invitee_discount(telegram_id)):
+                conn.rollback()
+                return "wrong_amount"
+        conn.execute(
+            "INSERT INTO paid_site_subscriptions (order_id, telegram_id, tier_id, amount_kopeks) VALUES (?, ?, ?, ?)",
+            (str(order_id), telegram_id, chosen_tier, amount_kopeks),
+        )
         _activate_subscription(conn, telegram_id, order_id, chosen_tier)
         return "applied"
 
@@ -460,20 +478,19 @@ def freeze_subscription(telegram_id: int, days: int) -> dict:
     if not (1 <= days <= MAX_FREEZE_DAYS):
         return {"ok": False, "reason": "invalid_days"}
 
-    # Сначала проверяем заморозку: has_active_subscription() не считает такую подписку активной.
-    if is_frozen(telegram_id):
-        return {"ok": False, "reason": "already_frozen"}
-
-    if not has_active_subscription(telegram_id):
-        return {"ok": False, "reason": "no_subscription"}
-
-    sub = get_subscription(telegram_id)
-    current_expires = datetime.fromisoformat(sub["expires_at"])
-    now = _now()
-    frozen_until = now + timedelta(days=days)
-    new_expires = current_expires + timedelta(days=days)
-
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        sub = conn.execute(
+            "SELECT expires_at, frozen_until FROM subscriptions WHERE telegram_id = ? AND status = 'active'",
+            (telegram_id,),
+        ).fetchone()
+        now = _now()
+        if not sub or datetime.fromisoformat(sub["expires_at"]) <= now:
+            return {"ok": False, "reason": "no_subscription"}
+        if sub["frozen_until"] and datetime.fromisoformat(sub["frozen_until"]) > now:
+            return {"ok": False, "reason": "already_frozen"}
+        frozen_until = now + timedelta(days=days)
+        new_expires = datetime.fromisoformat(sub["expires_at"]) + timedelta(days=days)
         conn.execute(
             "UPDATE subscriptions SET frozen_from = ?, frozen_until = ?, expires_at = ? WHERE telegram_id = ?",
             (now.isoformat(), frozen_until.isoformat(), new_expires.isoformat(), telegram_id),

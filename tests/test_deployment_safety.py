@@ -28,8 +28,8 @@ def test_site_order_migration_preserves_text_numeric_and_existing_deduplication(
         assert {row[0] for row in conn.execute("SELECT order_id FROM paid_site_subscriptions")} == {
             "42", "99", "Woo-007",
         }
-    assert db.apply_site_subscription_payment(42, 101, tier) == "duplicate"
-    assert db.apply_site_subscription_payment(99, 101, tier) == "duplicate"
+    assert db.apply_site_subscription_payment(42, 101, tier, 1188000) == "duplicate"
+    assert db.apply_site_subscription_payment(99, 101, tier, 1188000) == "duplicate"
 
 
 @pytest.mark.parametrize("kind", ["membership", "tierswitch"])

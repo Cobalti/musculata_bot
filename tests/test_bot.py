@@ -346,7 +346,8 @@ def test_checkout_retry_reuses_site_request_and_local_order(app, monkeypatch):
         main.handle_checkout(callback)
     main.handle_checkout(callback)
 
-    assert [call.kwargs["json"]["request_id"] for call in post.call_args_list] == ["order-tg-12345"] * 2
+    post.assert_called_once()
+    assert post.call_args.kwargs["json"]["request_id"] == "order-tg-12345"
     order, = main.orders_db.get_user_orders(USER_ID)
     assert order["site_order_id"] == 42
 
@@ -405,7 +406,7 @@ def test_first_referral_reward_is_granted_once(app, channel):
         with app.app.test_client() as client:
             for _ in range(2):
                 response = client.post("/webhook/payment-success", headers=SITE_HEADERS, json={
-                    "telegram_id": INVITEE_ID, "order_id": 42, "total": 1200,
+                    "telegram_id": INVITEE_ID, "order_id": 42, "total": 9504,
                     "type": "subscription", "tier_id": tier["id"],
                 })
                 assert response.status_code == 200
@@ -469,7 +470,7 @@ def test_payment_redelivery_preserves_subscription_dates(app, monkeypatch, chann
                 main.handle_successful_payment(paid)
             else:
                 response = client.post("/webhook/payment-success", headers=SITE_HEADERS, json={
-                    "telegram_id": USER_ID, "order_id": 42, "total": 1200,
+                    "telegram_id": USER_ID, "order_id": 42, "total": 11880,
                     "type": "subscription", "tier_id": tier["id"],
                 })
                 if response.status_code != 200:
@@ -495,7 +496,7 @@ def test_subscription_payment_is_atomic_on_failure_and_retry(app, monkeypatch, c
 
     def apply_payment():
         if channel == "site":
-            return db.apply_site_subscription_payment(42, USER_ID, tier["id"]) == "applied"
+            return db.apply_site_subscription_payment(42, USER_ID, tier["id"], 1188000) == "applied"
         invoice = db.get_telegram_invoice(paid.invoice_payload)
         return db.apply_telegram_payment(
             invoice, paid.telegram_payment_charge_id, paid.provider_payment_charge_id,
@@ -529,7 +530,7 @@ def test_payment_migration_preserves_existing_site_subscription(app):
     before = db.get_subscription(USER_ID)
     db._init_db()
     db._init_db()
-    assert db.apply_site_subscription_payment(42, USER_ID, tier_id) == "duplicate"
+    assert db.apply_site_subscription_payment(42, USER_ID, tier_id, 1188000) == "duplicate"
     assert db.get_subscription(USER_ID) == before
 
 
@@ -539,7 +540,7 @@ def test_site_subscription_accepts_existing_pending_tier(app):
     main.subscriptions_db.record_pending_subscription(USER_ID, tier_id)
     with app.app.test_client() as client:
         response = client.post("/webhook/payment-success", headers=SITE_HEADERS, json={
-            "telegram_id": USER_ID, "order_id": 42, "total": "1200.00", "type": "subscription",
+            "telegram_id": USER_ID, "order_id": 42, "total": "11880.00", "type": "subscription",
         })
     assert response.status_code == 200
     assert main.subscriptions_db.get_subscription(USER_ID)["tier_id"] == tier_id

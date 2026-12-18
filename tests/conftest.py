@@ -16,6 +16,8 @@ def app(monkeypatch, tmp_path):
         "TELEGRAM_WEBHOOK_SECRET": "test-telegram-secret",
         "X_WP_SECRET": "test-site-secret",
         "YOOKASSA_PROVIDER_TOKEN": "test-provider",
+        "YOOKASSA_TEST_PROVIDER_TOKEN": "",
+        "YOOKASSA_TEST_USER_ID": "",
         "ORDER_CHANNEL_ID": "",
         "ORDER_CHAT_ID": "",
         "X_BOT_TOKEN": "",
@@ -52,6 +54,11 @@ def app(monkeypatch, tmp_path):
 
     wsgi = importlib.import_module("wsgi")
     main = wsgi.bot_main
+    monkeypatch.setattr(main.payment_test, "DB", str(tmp_path / "payments.db"))
+    monkeypatch.setattr(main.payment_test, "USER_ID", 0)
+    monkeypatch.setattr(main.payment_test, "TOKEN", "")
+    monkeypatch.setattr(main.cart, "_carts", {})
+    monkeypatch.setattr(main.cart, "_checkouts", {})
     monkeypatch.setattr(main.analytics, "ANALYTICS_FILE", config.ANALYTICS_FILE)
     monkeypatch.setattr(importlib.import_module("errors"), "is_rate_limited", Mock(return_value=False))
     for method in (
@@ -59,6 +66,6 @@ def app(monkeypatch, tmp_path):
     ):
         monkeypatch.setattr(main.bot, method, Mock())
     monkeypatch.setattr(main.oath_sync, "send_renewed", Mock())
-    monkeypatch.setattr(main.order_access, "grant_access", Mock())
+    monkeypatch.setattr(main.order_access, "grant_access", Mock(wraps=main.order_access.grant_access))
     monkeypatch.setattr(wsgi.app, "testing", True)
     return wsgi

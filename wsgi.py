@@ -1,6 +1,7 @@
 """Точка входа Gunicorn для вебхуков Telegram и сайта."""
 
 import hmac
+from contextlib import closing
 import logging
 from uuid import uuid4
 
@@ -8,6 +9,7 @@ from flask import request, jsonify
 from telebot import types as telebot_types
 
 import main as bot_main
+import payment_test
 import subscriptions_db
 import webhooks
 from config import TELEGRAM_WEBHOOK_SECRET
@@ -41,6 +43,28 @@ def telegram_webhook():
         update = telebot_types.Update.de_json(data)
     except (AttributeError, KeyError, TypeError, ValueError):
         return jsonify({"error": "invalid update"}), 400
+
+    query = update.pre_checkout_query
+    if query and query.invoice_payload.startswith(payment_test.PREFIX):
+        try:
+            ok = False
+            if payment_test.enabled() and query.from_user.id == payment_test.USER_ID:
+                with closing(payment_test.connect()) as db:
+                    ok = payment_test.valid(db, query, query.from_user.id)
+        except Exception:
+            logger.exception("Test checkout validation failed")
+            ok = False
+
+        response = {
+            "method": "answerPreCheckoutQuery",
+            "pre_checkout_query_id": query.id,
+            "ok": ok,
+        }
+        if not ok:
+            response["error_message"] = "Недействительный тестовый счёт"
+
+        logger.info("Test checkout: approved=%s", ok)
+        return jsonify(response), 200
 
     owner = uuid4().hex
     try:

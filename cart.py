@@ -1,27 +1,80 @@
 """Корзины хранятся в памяти процесса. Скидка на сундуки зависит от уровня членства."""
 
+from dataclasses import dataclass
+from threading import Lock
+
 from products import PRODUCTS_BY_ID
 import packs
+import orders_db
 
 # {user_id: {item_id: qty}}
 _carts: dict[int, dict[int, int]] = {}
 
 
+@dataclass
+class Checkout:
+    request_id: str
+    receipt: dict | None = None
+
+
+_checkouts: dict[int, Checkout] = {}
+_checkout_guard = Lock()
+_checking_out: set[int] = set()
+
+
+def begin_checkout(user_id: int, callback_id: str) -> Checkout | None:
+    with _checkout_guard:
+        if user_id in _checking_out:
+            return None
+        items = get_cart(user_id)
+        checkout = _checkouts.get(user_id)
+        if checkout is None:
+            request_id = f"order-tg-{callback_id}"
+            if items:
+                request_id = orders_db.reserve_checkout(user_id, request_id, items)
+            checkout = Checkout(request_id)
+            _checkouts[user_id] = checkout
+        _checking_out.add(user_id)
+        return checkout
+
+
+def end_checkout(user_id: int):
+    with _checkout_guard:
+        _checking_out.discard(user_id)
+
+
 def get_cart(user_id: int) -> dict[int, int]:
+    if user_id not in _carts:
+        saved = orders_db.pending_checkout(user_id)
+        if saved:
+            request_id, items = saved
+            _checkouts[user_id] = Checkout(request_id)
+            _carts[user_id] = items
     return _carts.setdefault(user_id, {})
+
+
+def _discard_checkout(user_id: int):
+    checkout = _checkouts.get(user_id)
+    if checkout:
+        orders_db.discard_checkout(user_id, checkout.request_id)
+        _checkouts.pop(user_id, None)
 
 
 def add_item(user_id: int, item_id: int, qty: int = 1):
     cart = get_cart(user_id)
+    _discard_checkout(user_id)
     cart[item_id] = cart.get(item_id, 0) + qty
 
 
 def remove_item(user_id: int, item_id: int):
     cart = get_cart(user_id)
-    cart.pop(item_id, None)
+    if item_id in cart:
+        _discard_checkout(user_id)
+        cart.pop(item_id)
 
 
 def clear_cart(user_id: int):
+    _discard_checkout(user_id)
     _carts[user_id] = {}
 
 

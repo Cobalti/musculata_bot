@@ -23,6 +23,9 @@ def grant_access(bot, telegram_id: int) -> bool:
         logger.warning("Доступ не выдан: не заданы ORDER_CHANNEL_ID/ORDER_CHAT_ID")
         return False
 
+    if not subscriptions_db.has_active_subscription(telegram_id):
+        return False
+
     try:
         channel_link = bot.create_chat_invite_link(ORDER_CHANNEL_ID, member_limit=1).invite_link
         chat_link = bot.create_chat_invite_link(ORDER_CHAT_ID, member_limit=1).invite_link
@@ -53,16 +56,16 @@ def revoke_access(bot, telegram_id: int) -> bool:
     if not _configured():
         return False
 
+    success = True
     for chat_id in (ORDER_CHANNEL_ID, ORDER_CHAT_ID):
         try:
-            bot.ban_chat_member(chat_id, telegram_id)
-            bot.unban_chat_member(chat_id, telegram_id, only_if_banned=True)
-        except Exception as e:
-            # Пользователь мог уже выйти из чата.
-            logger.info(
-                "Не удалось исключить telegram_id=%s из chat_id=%s (возможно, его там и не было): %s",
-                telegram_id, chat_id, e,
-            )
+            if not bot.unban_chat_member(chat_id, telegram_id, only_if_banned=False):
+                success = False
+        except Exception:
+            success = False
+            logger.warning("Не удалось отозвать доступ в chat_id=%s", chat_id)
+    if not success:
+        return False
 
     subscriptions_db.set_access_granted(telegram_id, False)
     logger.info("Доступ в канал/чат Сообщества отозван: telegram_id=%s", telegram_id)

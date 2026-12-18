@@ -31,7 +31,7 @@ def _check_secret(req) -> bool:
         logger.warning("Вебхук отклонён: не задан X_WP_SECRET")
         return False
     incoming = req.headers.get("X-WP-Secret", "")
-    return hmac.compare_digest(incoming, X_WP_SECRET)
+    return hmac.compare_digest(incoming.encode(), X_WP_SECRET.encode())
 
 
 def _notify(telegram_id: int, text: str, parse_mode: str | None = None):
@@ -50,13 +50,23 @@ def missing_items():
     if not _check_secret(request):
         return jsonify({"error": "invalid secret"}), 401
 
-    data = request.get_json(silent=True) or {}
-    telegram_id = data.get("telegram_id")
-    missing = data.get("missing_items", [])
-
-    if not telegram_id or not missing:
-        logger.warning("missing-items: некорректное тело запроса: %s", data)
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get("missing_items"), list) or not data["missing_items"]:
         return jsonify({"error": "bad payload"}), 400
+    try:
+        telegram_id = _positive_id(data.get("telegram_id"))
+        order_id = _positive_id(data["order_id"]) if "order_id" in data else None
+        missing = [_positive_id(item) for item in data["missing_items"]]
+    except ValueError:
+        return jsonify({"error": "bad payload"}), 400
+
+    result = orders_db.mark_order_missing_items(order_id, telegram_id, missing)
+    if result == "unknown":
+        return jsonify({"error": "unknown order or items"}), 404
+    if result == "ambiguous":
+        return jsonify({"error": "order_id required"}), 409
+    if result == "duplicate":
+        return jsonify({"status": "ok"}), 200
 
     ids_str = ", ".join(str(i) for i in missing)
     text = (
@@ -65,7 +75,6 @@ def missing_items():
         f"Мы сформировали счёт на доступные позиции."
     )
 
-    orders_db.mark_order_missing_items(site_order_id=None, telegram_id=telegram_id, missing_items=missing)
     _notify(telegram_id, text, parse_mode="HTML")
 
     logger.info("missing-items обработан: telegram_id=%s items=%s", telegram_id, missing)
@@ -84,9 +93,9 @@ def payment_success():
 
     payment_type = data.get("type", "order")
     try:
-        telegram_id = _payment_id(data.get("telegram_id"))
-        order_id = _payment_id(data.get("order_id"))
-        tier_id = _payment_id(data["tier_id"]) if data.get("tier_id") is not None else None
+        telegram_id = _positive_id(data.get("telegram_id"))
+        order_id = _positive_id(data.get("order_id"))
+        tier_id = _positive_id(data["tier_id"]) if data.get("tier_id") is not None else None
         total = Decimal(str(data.get("total")))
         if (
             not total.is_finite()
@@ -99,14 +108,19 @@ def payment_success():
     except (ValueError, InvalidOperation):
         return jsonify({"error": "bad payload"}), 400
 
+    amount_kopeks = int(total * 100)
     total = format(total.quantize(Decimal("0.01")), "f").rstrip("0").rstrip(".")
 
     if payment_type == "subscription":
         # Сайт уже знает о своей оплате. Обновляем локальную подписку.
         # Если сайт не передал tier_id, берём выбранный тариф из pending_subscriptions.
-        result = subscriptions_db.apply_site_subscription_payment(order_id, telegram_id, tier_id)
+        result = subscriptions_db.apply_site_subscription_payment(order_id, telegram_id, tier_id, amount_kopeks)
         if result == "duplicate":
             return jsonify({"status": "ok"}), 200
+        if result == "conflict":
+            return jsonify({"error": "subscription payment mismatch"}), 409
+        if result == "wrong_amount":
+            return jsonify({"error": "invalid subscription amount"}), 400
         if result == "invalid":
             return jsonify({"error": "invalid subscription tier"}), 400
 
@@ -134,6 +148,8 @@ def payment_success():
     result = orders_db.mark_order_paid(site_order_id=order_id, telegram_id=telegram_id, total=total)
     if result == "duplicate":
         return jsonify({"status": "ok"}), 200
+    if result == "conflict":
+        return jsonify({"error": "order amount mismatch"}), 409
     if result == "unknown":
         logger.warning(
             "payment-success: заказ order_id=%s telegram_id=%s не найден в orders_db",
@@ -151,7 +167,7 @@ def payment_success():
     return jsonify({"status": "ok"}), 200
 
 
-def _payment_id(value) -> int:
+def _positive_id(value) -> int:
     value = str(value)
     if not (1 <= len(value) <= 19 and value.isascii() and value.isdecimal()):
         raise ValueError

@@ -3,7 +3,10 @@
 import json
 import logging
 import os
-import requests
+if os.environ.get("MUSCULATA_TRANSIT") == "1":
+    import telegram_transport as requests
+else:
+    import requests
 
 logger = logging.getLogger("emoji_ui")
 

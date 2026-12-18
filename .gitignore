@@ -24,3 +24,12 @@ analytics.csv
 *.sqlite3-journal
 *.sqlite3-wal
 *.sqlite3-shm
+
+/deploy/*.txt
+/deploy/*.csv
+/deploy/*-evidence.md
+/deploy/*-ticket*.md
+*.key
+*.pem
+*.pfx
+*.p12

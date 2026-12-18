@@ -60,6 +60,8 @@ def main() -> None:
         "X_BOT_TOKEN": "",
         "X_WP_SECRET": "",
         "YOOKASSA_PROVIDER_TOKEN": "",
+        "YOOKASSA_TEST_PROVIDER_TOKEN": "",
+        "YOOKASSA_TEST_USER_ID": "",
         "ORDER_CHANNEL_ID": "",
         "ORDER_CHAT_ID": "",
         "PUBLIC_WEBHOOK_URL": "",

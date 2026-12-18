@@ -85,6 +85,7 @@ def check_polling(module, **kwargs):
     assert config.ORDER_CHANNEL_ID is None and config.ORDER_CHAT_ID is None
     assert config.PUBLIC_WEBHOOK_URL == ""
     assert not app["payments"].is_configured()
+    assert not app["payment_test"].enabled()
     assert integrations.create_order(101, [1])["status"] == "error"
     assert app["oath_sync"].X_BOT_TOKEN == ""
     assert health_check._check_databases()[0]
@@ -106,6 +107,8 @@ requests.sessions.Session.send.assert_not_called()
         "ORDER_CHAT_ID": "-1002",
         "X_BOT_TOKEN": "inherited-test-value",
         "YOOKASSA_PROVIDER_TOKEN": "inherited-test-value",
+        "YOOKASSA_TEST_PROVIDER_TOKEN": "123:TEST:dummy",
+        "YOOKASSA_TEST_USER_ID": "101",
         "PUBLIC_WEBHOOK_URL": "https://example.invalid",
         "MUSCULATA_DATA_DIR": str(tmp_path / "wrong-data"),
     }

@@ -7,7 +7,10 @@ import sqlite3
 import logging
 import threading
 import time
-import requests
+if os.environ.get("MUSCULATA_TRANSIT") == "1":
+    import telegram_transport as requests
+else:
+    import requests
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path

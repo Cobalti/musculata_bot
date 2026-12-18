@@ -5,6 +5,7 @@ import json
 import os
 import logging
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from contextlib import contextmanager
 
 logger = logging.getLogger("orders_db")
@@ -14,6 +15,14 @@ DB_PATH = os.path.join(os.environ.get("MUSCULATA_DATA_DIR", os.path.dirname(__fi
 
 def _init_db():
     with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS pending_checkouts (
+                telegram_id INTEGER PRIMARY KEY,
+                request_id TEXT NOT NULL,
+                cart_json TEXT NOT NULL
+            )
+        """)
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS orders (
@@ -29,6 +38,8 @@ def _init_db():
             )
             """
         )
+        if "missing_reported" not in {r["name"] for r in conn.execute("PRAGMA table_info(orders)")}:
+            conn.execute("ALTER TABLE orders ADD COLUMN missing_reported INTEGER")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_orders_telegram_id ON orders(telegram_id)"
         )
@@ -55,9 +66,36 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def pending_checkout(telegram_id: int):
+    with _connect() as conn:
+        row = conn.execute("SELECT request_id, cart_json FROM pending_checkouts WHERE telegram_id = ?",
+                           (telegram_id,)).fetchone()
+    if row:
+        return row["request_id"], dict(json.loads(row["cart_json"]))
+
+
+def reserve_checkout(telegram_id: int, request_id: str, items: dict[int, int]) -> str:
+    snapshot = json.dumps(list(items.items()))
+    with _connect() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT request_id, cart_json FROM pending_checkouts WHERE telegram_id = ?",
+                           (telegram_id,)).fetchone()
+        if row and dict(json.loads(row["cart_json"])) == items:
+            return row["request_id"]
+        conn.execute("INSERT OR REPLACE INTO pending_checkouts VALUES (?, ?, ?)",
+                     (telegram_id, request_id, snapshot))
+        return request_id
+
+
+def discard_checkout(telegram_id: int, request_id: str):
+    with _connect() as conn:
+        conn.execute("DELETE FROM pending_checkouts WHERE telegram_id = ? AND request_id = ?",
+                     (telegram_id, request_id))
+
+
 def create_order_record(telegram_id: int, site_order_id: int | None,
                           checkout_url: str | None, items: list[int],
-                          status: str = "pending") -> int:
+                          status: str = "pending", *, missing_reported: bool | None = None) -> int:
     """
     Сохраняет заказ сразу после ответа от сайта (create_order в integrations.py).
     Возвращает внутренний id записи.
@@ -73,10 +111,10 @@ def create_order_record(telegram_id: int, site_order_id: int | None,
                 return existing["id"]
         cur = conn.execute(
             """
-            INSERT INTO orders (telegram_id, site_order_id, status, checkout_url, items_json, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            INSERT INTO orders (telegram_id, site_order_id, status, checkout_url, items_json, created_at, missing_reported)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (telegram_id, site_order_id, status, checkout_url, json.dumps(items), _now()),
+            (telegram_id, site_order_id, status, checkout_url, json.dumps(items), _now(), missing_reported),
         )
         return cur.lastrowid
 
@@ -84,42 +122,55 @@ def create_order_record(telegram_id: int, site_order_id: int | None,
 def mark_order_paid(site_order_id: int, telegram_id: int, total: str) -> str:
     """Фиксирует оплату один раз для заказа указанного покупателя."""
     with _connect() as conn:
-        cur = conn.execute(
-            """
-            UPDATE orders
-            SET status = 'paid', total = ?, paid_at = ?
-            WHERE site_order_id = ? AND telegram_id = ? AND paid_at IS NULL AND status != 'paid'
-            """,
-            (total, _now(), site_order_id, telegram_id),
-        )
-        if cur.rowcount:
-            return "applied"
-        row = conn.execute(
-            "SELECT 1 FROM orders WHERE site_order_id = ? AND telegram_id = ?",
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT id, status, paid_at, total FROM orders WHERE site_order_id = ? AND telegram_id = ? LIMIT 2",
             (site_order_id, telegram_id),
-        ).fetchone()
-        return "duplicate" if row else "unknown"
+        ).fetchall()
+        if not rows:
+            return "unknown"
+        if len(rows) != 1:
+            return "conflict"
+        row = rows[0]
+        if row["paid_at"] is not None or row["status"] == "paid":
+            try:
+                return "duplicate" if Decimal(str(row["total"])) == Decimal(total) else "conflict"
+            except InvalidOperation:
+                return "conflict"
+        conn.execute("UPDATE orders SET status = 'paid', total = ?, paid_at = ? WHERE id = ?",
+                     (total, _now(), row["id"]))
+        return "applied"
 
 
-def mark_order_missing_items(site_order_id: int | None, telegram_id: int, missing_items: list[int]) -> None:
-    """Помечает последний ожидающий заказ пользователя как заказ с недоступными товарами."""
+def mark_order_missing_items(site_order_id: int | None, telegram_id: int, missing_items: list[int]) -> str:
     with _connect() as conn:
-        cur = conn.execute(
-            """
-            SELECT id FROM orders
-            WHERE telegram_id = ? AND status = 'pending'
-            ORDER BY created_at DESC LIMIT 1
-            """,
-            (telegram_id,),
-        )
-        row = cur.fetchone()
-        if not row:
-            logger.warning("mark_order_missing_items: нет pending-заказа для telegram_id=%s", telegram_id)
-            return
-        conn.execute(
-            "UPDATE orders SET status = 'missing_items' WHERE id = ? AND status = 'pending'",
-            (row["id"],),
-        )
+        conn.execute("BEGIN IMMEDIATE")
+        sql = "SELECT id, status, items_json FROM orders WHERE telegram_id = ?"
+        params = [telegram_id]
+        if site_order_id is not None:
+            sql += " AND site_order_id = ?"
+            params.append(site_order_id)
+        else:
+            sql += " AND missing_reported IS NOT 0"
+
+        missing = set(missing_items)
+        matches = []
+        for candidate in conn.execute(sql, params):
+            try:
+                items = json.loads(candidate["items_json"] or "[]")
+                if isinstance(items, list) and missing.issubset(int(item) for item in items):
+                    matches.append(candidate)
+            except (TypeError, ValueError, OverflowError):
+                return "ambiguous"
+        if not matches:
+            return "unknown"
+        if len(matches) > 1:
+            return "ambiguous"
+        row = matches[0]
+        if row["status"] != "pending":
+            return "duplicate"
+        conn.execute("UPDATE orders SET status = 'missing_items', missing_reported = 1 WHERE id = ?", (row["id"],))
+        return "applied"
 
 
 def get_user_orders(telegram_id: int, limit: int = 10) -> list[dict]:

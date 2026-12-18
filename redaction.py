@@ -7,7 +7,7 @@ from urllib.parse import quote, quote_plus
 
 _SECRET_NAMES = (
     "BOT_TOKEN", "TEST_BOT_TOKEN", "X_BOT_TOKEN", "X_WP_SECRET",
-    "TELEGRAM_WEBHOOK_SECRET", "YOOKASSA_PROVIDER_TOKEN",
+    "TELEGRAM_WEBHOOK_SECRET", "YOOKASSA_PROVIDER_TOKEN", "YOOKASSA_TEST_PROVIDER_TOKEN",
 )
 _TELEGRAM_URL_TOKEN = re.compile(r"(/bot)[0-9]+(?::|%3a)[A-Za-z0-9_-]+", re.IGNORECASE)
 

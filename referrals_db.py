@@ -78,14 +78,14 @@ def register_referral(referrer_id: int, invitee_id: int) -> tuple[bool, str]:
     """Связывает приглашённого с первым пригласившим. Самоприглашение отклоняется."""
     if referrer_id == invitee_id:
         return False, "self_referral"
-    if get_referral(invitee_id) is not None:
-        return False, "already_has_referrer"
-
     with _connect() as conn:
-        conn.execute(
-            "INSERT INTO referrals (invitee_id, referrer_id, status, invited_at) VALUES (?, ?, 'pending', ?)",
+        result = conn.execute(
+            "INSERT INTO referrals (invitee_id, referrer_id, status, invited_at) VALUES (?, ?, 'pending', ?) "
+            "ON CONFLICT(invitee_id) DO NOTHING",
             (invitee_id, referrer_id, _now()),
         )
+        if not result.rowcount:
+            return False, "already_has_referrer"
     logger.info("Реферальная связь: referrer=%s invitee=%s", referrer_id, invitee_id)
     return True, "ok"
 

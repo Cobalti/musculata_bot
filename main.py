@@ -26,6 +26,7 @@ import consent_db
 import health_check
 import pack4_db
 import payments
+import payment_test
 from redaction import redact_secrets
 import order_access
 import oath_sync
@@ -36,6 +37,8 @@ import packs
 logger = logging.getLogger("main")
 # Вебхук ждёт обработку синхронно, прямой запуск использует polling.
 bot = telebot.TeleBot(BOT_TOKEN, threaded=__name__ == "__main__", num_threads=16)
+
+payment_test.register(bot)
 
 
 def safe_answer_callback_query(call_id, text=None, show_alert=False):
@@ -112,10 +115,12 @@ def _handle_referral_start_param(message):
     if len(parts) < 2:
         return
     param = parts[1].strip()
-    if not param.isdigit():
+    if not (1 <= len(param) <= 19 and param.isascii() and param.isdecimal()):
         return
 
     referrer_id = int(param)
+    if not 0 < referrer_id < 2**63:
+        return
     invitee_id = message.from_user.id
 
     if consent_db.has_consent(invitee_id):
@@ -372,7 +377,10 @@ def handle_pack_add(call):
     safe_answer_callback_query(call.id, f"Сундук «{pack['name']}» в корзине ⚔")
 
     # обновляем клавиатуру, чтобы показать счётчик в корзине
-    import requests as _rq
+    if os.environ.get("MUSCULATA_TRANSIT") == "1":
+        import telegram_transport as _rq
+    else:
+        import requests as _rq
     _rq.post(
         f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup",
         json={
@@ -457,7 +465,10 @@ def handle_add_to_cart(call):
     safe_answer_callback_query(call.id, "Добавлено ⚔")
 
     # Словарь клавиатуры с эмодзи передаём напрямую в Bot API.
-    import requests as _rq
+    if os.environ.get("MUSCULATA_TRANSIT") == "1":
+        import telegram_transport as _rq
+    else:
+        import requests as _rq
     _rq.post(
         f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup",
         json={
@@ -503,24 +514,35 @@ def handle_remove_item(call):
 def handle_checkout(call):
     """Создаёт заказ в магазине и показывает ссылку на оплату."""
     user_id = call.from_user.id
-    user_cart = cart.get_cart(user_id)
+    checkout = cart.begin_checkout(user_id, call.id)
+    if checkout is None:
+        safe_answer_callback_query(call.id)
+        return
+    try:
+        _checkout(call, user_id, checkout)
+    finally:
+        cart.end_checkout(user_id)
+
+
+def _checkout(call, user_id, checkout):
+    user_cart = cart.get_cart(user_id).copy()
 
     if not user_cart:
         safe_answer_callback_query(call.id, "Корзина пуста")
         return
 
     safe_answer_callback_query(call.id)
-    items_list = list(user_cart.keys())
+    items_list = [item_id for item_id, qty in user_cart.items() for _ in range(qty)]
 
     # Магазин рассчитывает скидку на сундуки отдельно. Купон для корзины с сундуками не передаём.
     has_pack_in_cart = any(packs.is_pack_id(item_id) for item_id in items_list)
     promo_code = None if has_pack_in_cart else "TELEGRAM10"
 
-    response = create_order(
+    response = checkout.receipt or create_order(
         telegram_id=user_id,
         items=items_list,
         promotions=promo_code,
-        request_id=f"order-tg-{call.id}",
+        request_id=checkout.request_id,
     )
 
     if response.get("status") == "error" or not response.get("checkout_url"):
@@ -539,7 +561,10 @@ def handle_checkout(call):
 
     order_id = response.get("order_id")
     checkout_url = response.get("checkout_url")
-    missing_reported = response.get("missing_items_reported", False)
+    missing_reported = response.get("missing_items_reported")
+    checkout.receipt = {
+        "order_id": order_id, "checkout_url": checkout_url, "missing_items_reported": missing_reported,
+    }
 
     # Локальная запись нужна для истории заказов и вебхука оплаты.
     orders_db.create_order_record(
@@ -547,6 +572,7 @@ def handle_checkout(call):
         site_order_id=order_id,
         checkout_url=checkout_url,
         items=items_list,
+        missing_reported=missing_reported if isinstance(missing_reported, bool) else None,
     )
 
     analytics.log_event(user_id, call.from_user.username, "checkout", f"Order #{order_id}")
@@ -578,7 +604,8 @@ def handle_checkout(call):
         show_content(call.message.chat.id, user_id, text, reply_markup=markup, parse_mode="HTML")
 
 
-    cart.clear_cart(user_id)
+    if cart.get_cart(user_id) == user_cart:
+        cart.clear_cart(user_id)
 
 
 # ---------- Пригласить соратника ----------
@@ -850,7 +877,7 @@ def handle_tier_subscribe(call):
         return
 
     user_id = call.from_user.id
-    if subscriptions_db.has_active_subscription(user_id):
+    if subscriptions_db.has_active_subscription(user_id) or subscriptions_db.is_frozen(user_id):
         safe_answer_callback_query(call.id, "Ты уже в сообществе")
         return
 
@@ -895,6 +922,10 @@ def handle_tier_subscribe(call):
 def handle_pre_checkout_query(pre_checkout_query):
     telegram_id = pre_checkout_query.from_user.id
     invoice = payments.validate_invoice(pre_checkout_query, telegram_id)
+    if invoice and not invoice["is_upgrade"] and (
+        subscriptions_db.has_active_subscription(telegram_id) or subscriptions_db.is_frozen(telegram_id)
+    ):
+        invoice = None
     if invoice and invoice["is_upgrade"]:
         current_tier = subscriptions_db.get_active_tier_id(telegram_id)
         if current_tier is None or (
@@ -902,13 +933,19 @@ def handle_pre_checkout_query(pre_checkout_query):
         ):
             invoice = None
 
-    if invoice and not invoice["telegram_charge_id"]:
-        bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
-    else:
-        bot.answer_pre_checkout_query(
-            pre_checkout_query.id, ok=False,
-            error_message="Счёт недействителен. Вернись в меню и запроси новый счёт.",
-        )
+    ok = bool(invoice and not invoice["telegram_charge_id"])
+    try:
+        if ok:
+            bot.answer_pre_checkout_query(pre_checkout_query.id, ok=True)
+        else:
+            bot.answer_pre_checkout_query(
+                pre_checkout_query.id, ok=False,
+                error_message="Счёт недействителен. Вернись в меню и запроси новый счёт.",
+            )
+    except telebot.apihelper.ApiTelegramException as exc:
+        if exc.error_code != 400 or "query is too old" not in exc.description.lower():
+            raise
+        logger.info("Время подтверждения счёта истекло")
 
 
 @bot.message_handler(content_types=["successful_payment"])
@@ -948,12 +985,15 @@ def handle_successful_payment(message):
     analytics.log_event(telegram_id, message.from_user.username, "membership_paid", str(tier_id))
 
     _diamond = f'<tg-emoji emoji-id="{emoji_ids.DIAMOND}">💎</tg-emoji>'
-    bot.send_message(
-        message.chat.id,
-        f"{_diamond} <b>Добро пожаловать в сообщество!</b>\n\n"
-        f"Твой уровень: «{tier_name}». Подробности в разделе «Сообщество».",
-        parse_mode="HTML",
-    )
+    try:
+        bot.send_message(
+            message.chat.id,
+            f"{_diamond} <b>Добро пожаловать в сообщество!</b>\n\n"
+            f"Твой уровень: «{tier_name}». Подробности в разделе «Сообщество».",
+            parse_mode="HTML",
+        )
+    except Exception:
+        logger.warning("Не удалось отправить подтверждение членства")
 
     # Выдаём доступ сразу. Фоновая сверка служит запасным путём.
     order_access.grant_access(bot, telegram_id)
@@ -1350,6 +1390,9 @@ def _parse_pack4_input(text: str) -> tuple[list[dict], str | None, list[str]]:
             price = int(price_str)
         except ValueError:
             errors.append(f"Строка {line_no}: цена «{price_str}» не похожа на число")
+            continue
+        if price < 0:
+            errors.append(f"Строка {line_no}: цена не может быть отрицательной")
             continue
         if not name or not brand:
             errors.append(f"Строка {line_no}: пустое название или бренд")

@@ -37,3 +37,7 @@ ORDER_CHAT_ID = int(_chat_id) if _chat_id else None
 
 PUBLIC_WEBHOOK_URL = os.environ.get("PUBLIC_WEBHOOK_URL", "").rstrip("/")
 TELEGRAM_WEBHOOK_SECRET = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "")
+
+if os.environ.get("MUSCULATA_TRANSIT") == "1":
+    import telegram_transport
+    telegram_transport.configure()
