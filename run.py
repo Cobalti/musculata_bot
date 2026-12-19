@@ -11,6 +11,7 @@ import threading
 import time
 
 import main as bot_main
+import catalog_sync
 import order_access
 import oath_sync
 import subscriptions_db
@@ -118,6 +119,7 @@ def main():
     bot_main.health_check.start_periodic_check(bot_main.BOT_TOKEN)
 
     register_telegram_webhook()
+    catalog_sync.start()
     start_order_access_reconciliation()
     start_oath_events_retry()
     start_unfreeze_detection()

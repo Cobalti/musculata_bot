@@ -7,7 +7,11 @@ from telebot import types
 from datetime import datetime
 
 from config import BOT_TOKEN, ADMIN_CHAT_ID, LOCAL_MODE
-from products import PRODUCTS_BY_ID, category_by_index
+from html import escape
+import catalog_photos
+import catalog_sync
+import products
+from products import PRODUCTS_BY_ID
 import keyboards
 from keyboards import ALL_CATEGORIES
 import cart
@@ -372,6 +376,9 @@ def handle_pack_add(call):
         return
 
     user_id = call.from_user.id
+    if pack_id not in products.current().packs:
+        safe_answer_callback_query(call.id, "Сундук временно недоступен")
+        return
     cart.add_item(user_id, pack_id, qty=1)
     analytics.log_event(user_id, call.from_user.username, "pack_added", pack["name"])
     safe_answer_callback_query(call.id, f"Сундук «{pack['name']}» в корзине ⚔")
@@ -392,7 +399,13 @@ def handle_pack_add(call):
     )
 
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("cat:"))
+@bot.callback_query_handler(func=lambda c: c.data.startswith(("cat:", "view:", "add:")))
+@safe_handler(bot)
+def handle_old_catalog(call):
+    safe_answer_callback_query(call.id, "Каталог обновился. Открой его заново.")
+
+
+@bot.callback_query_handler(func=lambda c: c.data.startswith("wc_cat:"))
 @safe_handler(bot)
 def handle_category_page(call):
     safe_answer_callback_query(call.id)
@@ -400,9 +413,13 @@ def handle_category_page(call):
     cat_idx = int(cat_idx)
     page = int(page)
 
-    category_name = category_by_index(cat_idx) if cat_idx != ALL_CATEGORIES else None
+    category_name = products.current().categories.get(cat_idx)
+    if page < 0 or (cat_idx != ALL_CATEGORIES and not category_name):
+        show_content(call.message.chat.id, call.from_user.id, "Выбери категорию заново:",
+                     reply_markup=keyboards.categories_keyboard_dict())
+        return
     _sc = f'<tg-emoji emoji-id="{emoji_ids.SCROLL}">📜</tg-emoji>'
-    header = f"{_sc} Категория: {category_name}" if category_name else f"{_sc} Все товары:"
+    header = f"{_sc} Категория: {escape(category_name)}" if category_name else f"{_sc} Все товары:"
 
     if page == 0:
         analytics.log_event(
@@ -413,7 +430,7 @@ def handle_category_page(call):
     edit_or_resend(call.message.chat.id, call.from_user.id, call.message.message_id, header, reply_markup=kb)
 
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("view:"))
+@bot.callback_query_handler(func=lambda c: c.data.startswith("wc_view:"))
 @safe_handler(bot)
 def handle_view_product(call):
     _, pid, page, cat_idx = call.data.split(":")
@@ -436,31 +453,42 @@ def handle_view_product(call):
     except Exception:
         pass
 
-    caption = (
-        f'<tg-emoji emoji-id="{emoji_ids.SWORD}">⚔️</tg-emoji> <b>{product["name"]}</b>\n'
-        f'<tg-emoji emoji-id="{emoji_ids.DIAMOND}">💎</tg-emoji> Цена: <b>{product["price"]} ₽</b>'
-    )
-    kb = keyboards.product_card_keyboard_dict(
-        product["id"], int(page), int(cat_idx), call.from_user.id
-    )
-    with open(PLACEHOLDER_IMAGE_PATH, "rb") as photo:
-        result = emoji_ui.send_photo_with_emoji(
-            call.message.chat.id, photo, caption_html=caption, reply_markup=kb,
+    lines = [
+        f'<tg-emoji emoji-id="{emoji_ids.SWORD}">⚔️</tg-emoji> <b>{escape(product["name"][:150])}</b>',
+        f'<tg-emoji emoji-id="{emoji_ids.DIAMOND}">💎</tg-emoji> Цена: <b>{product["price"]} ₽</b>',
+    ]
+    if product["brand"]:
+        lines.append(f'Бренд: {escape(product["brand"][:80])}')
+    lines.append("В наличии" if product["stock"] else "Нет в наличии")
+    if product["description"]:
+        lines.append("\n" + escape(product["description"][:420]))
+    kb = keyboards.product_card_keyboard_dict(product["id"], int(page), int(cat_idx), call.from_user.id)
+
+    def send(photo):
+        return emoji_ui.send_photo_with_emoji(
+            call.message.chat.id, photo, caption_html="\n".join(lines), reply_markup=kb,
         )
+
+    result = catalog_photos.send(product, BOT_TOKEN.split(":", 1)[0], send, PLACEHOLDER_IMAGE_PATH)
     if result.get("ok"):
         state.set_content(call.from_user.id, result["result"]["message_id"])
 
 
-@bot.callback_query_handler(func=lambda c: c.data.startswith("add:"))
+@bot.callback_query_handler(func=lambda c: c.data.startswith("wc_add:"))
 @safe_handler(bot)
 def handle_add_to_cart(call):
     _, pid, page, cat_idx = call.data.split(":")
     user_id = call.from_user.id
-    cart.add_item(user_id, int(pid), qty=1)
-
     product = PRODUCTS_BY_ID.get(int(pid))
-    if product:
-        analytics.log_event(user_id, call.from_user.username, "add_to_cart", product["name"])
+    if not product or not product["stock"]:
+        safe_answer_callback_query(call.id, "Товар недоступен")
+        return
+    amount = products.increment(product, cart.get_cart(user_id).get(int(pid), 0))
+    if not amount:
+        safe_answer_callback_query(call.id, "Больше добавить нельзя. Проверь количество в корзине.")
+        return
+    cart.add_item(user_id, int(pid), qty=amount)
+    analytics.log_event(user_id, call.from_user.username, "add_to_cart", product["name"])
 
     safe_answer_callback_query(call.id, "Добавлено ⚔")
 
@@ -469,15 +497,18 @@ def handle_add_to_cart(call):
         import telegram_transport as _rq
     else:
         import requests as _rq
-    _rq.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup",
-        json={
-            "chat_id": call.message.chat.id,
-            "message_id": call.message.message_id,
-            "reply_markup": keyboards.product_card_keyboard_dict(int(pid), int(page), int(cat_idx), user_id),
-        },
-        timeout=10,
-    )
+    try:
+        _rq.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/editMessageReplyMarkup",
+            json={
+                "chat_id": call.message.chat.id,
+                "message_id": call.message.message_id,
+                "reply_markup": keyboards.product_card_keyboard_dict(int(pid), int(page), int(cat_idx), user_id),
+            },
+            timeout=10,
+        )
+    except _rq.exceptions.RequestException:
+        logger.warning("Товар добавлен, не удалось обновить кнопку Telegram")
 
 
 # ---------- Корзина ----------
@@ -488,11 +519,12 @@ def handle_cart_button(message):
     delete_user_message(message)
     state.clear_awaiting_support(message.from_user.id)
     user_id = message.from_user.id
+    catalog = products.current()
     show_content(
         message.chat.id,
         user_id,
-        cart.cart_text(user_id),
-        reply_markup=keyboards.cart_keyboard_dict(user_id),
+        cart.cart_text(user_id, catalog),
+        reply_markup=keyboards.cart_keyboard_dict(user_id, catalog),
     )
 
 
@@ -501,15 +533,16 @@ def handle_cart_button(message):
 def handle_remove_item(call):
     pid = int(call.data.split(":")[1])
     cart.remove_item(call.from_user.id, pid)
+    catalog = products.current()
     safe_answer_callback_query(call.id, "Убрано из корзины")
     edit_or_resend(
         call.message.chat.id, call.from_user.id, call.message.message_id,
-        cart.cart_text(call.from_user.id),
-        reply_markup=keyboards.cart_keyboard_dict(call.from_user.id),
+        cart.cart_text(call.from_user.id, catalog),
+        reply_markup=keyboards.cart_keyboard_dict(call.from_user.id, catalog),
     )
 
 
-@bot.callback_query_handler(func=lambda c: c.data == "checkout")
+@bot.callback_query_handler(func=lambda c: c.data == "checkout" or c.data.startswith("checkout:"))
 @safe_handler(bot)
 def handle_checkout(call):
     """Создаёт заказ в магазине и показывает ссылку на оплату."""
@@ -532,10 +565,28 @@ def _checkout(call, user_id, checkout):
         return
 
     safe_answer_callback_query(call.id)
-    items_list = [item_id for item_id, qty in user_cart.items() for _ in range(qty)]
+    displayed = getattr(call, "data", None)
+    try:
+        catalog = catalog_sync.refresh(checkout=True)
+        items_list = cart.order_items(user_cart, catalog)
+    except Exception as exc:
+        logger.warning("Проверка каталога не пройдена (%s)", type(exc).__name__)
+        latest = products.current()
+        show_content(call.message.chat.id, user_id,
+                     "Не удалось подтвердить цену и наличие всех позиций. Проверь корзину или попробуй позже.\n\n"
+                     + cart.cart_text(user_id, latest),
+                     reply_markup=keyboards.cart_keyboard_dict(user_id, latest))
+        return
+    quote = cart.quote_id(user_cart, cart._tier_of(user_id), catalog)
+    if (displayed and displayed != f"checkout:{quote}") or user_cart != cart.get_cart(user_id):
+        show_content(call.message.chat.id, user_id,
+                     "Состав или стоимость изменились. Проверь корзину и подтверди заказ.\n\n"
+                     + cart.cart_text(user_id, catalog),
+                     reply_markup=keyboards.cart_keyboard_dict(user_id, catalog))
+        return
 
     # Магазин рассчитывает скидку на сундуки отдельно. Купон для корзины с сундуками не передаём.
-    has_pack_in_cart = any(packs.is_pack_id(item_id) for item_id in items_list)
+    has_pack_in_cart = any(packs.is_pack_id(item_id) for item_id in user_cart)
     promo_code = None if has_pack_in_cart else "TELEGRAM10"
 
     response = checkout.receipt or create_order(
@@ -1677,6 +1728,7 @@ if __name__ == "__main__":
         print(redact_secrets(f"⚠️ Не удалось зарегистрировать /start: {e}"))
         print("   Бот всё равно запустится, просто команда не будет видна в '/' меню.")
 
+    catalog_sync.start()
     run_startup_healthcheck()
     health_check.start_periodic_check(BOT_TOKEN)
 

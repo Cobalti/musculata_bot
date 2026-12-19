@@ -48,8 +48,11 @@ def create_order(telegram_id: int, items: list[int], promotions: str | None = No
 
     try:
         response = requests.post(
-            SITE_ORDER_ENDPOINT, json=payload, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS
+            SITE_ORDER_ENDPOINT, json=payload, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS,
+            allow_redirects=False,
         )
+        if response.is_redirect is True:
+            return _error_response()
         response.raise_for_status()
         data = response.json()
         logger.info(
@@ -58,7 +61,7 @@ def create_order(telegram_id: int, items: list[int], promotions: str | None = No
         )
         return data
     except requests.exceptions.RequestException as e:
-        logger.error("Ошибка при создании заказа для telegram_id=%s: %s", telegram_id, e)
+        logger.error("Ошибка при создании заказа для telegram_id=%s: %s", telegram_id, type(e).__name__)
         return _error_response()
     except ValueError as e:
         logger.error("Сайт вернул невалидный JSON для telegram_id=%s: %s", telegram_id, e)

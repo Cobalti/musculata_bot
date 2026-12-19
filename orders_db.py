@@ -23,6 +23,8 @@ def _init_db():
                 cart_json TEXT NOT NULL
             )
         """)
+        if "woo_ids" not in {r["name"] for r in conn.execute("PRAGMA table_info(pending_checkouts)")}:
+            conn.execute("ALTER TABLE pending_checkouts ADD COLUMN woo_ids INTEGER NOT NULL DEFAULT 0")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS orders (
@@ -68,21 +70,27 @@ def _now() -> str:
 
 def pending_checkout(telegram_id: int):
     with _connect() as conn:
-        row = conn.execute("SELECT request_id, cart_json FROM pending_checkouts WHERE telegram_id = ?",
+        row = conn.execute("SELECT request_id, cart_json, woo_ids FROM pending_checkouts WHERE telegram_id = ?",
                            (telegram_id,)).fetchone()
     if row:
-        return row["request_id"], dict(json.loads(row["cart_json"]))
+        items = dict(json.loads(row["cart_json"]))
+        if not row["woo_ids"]:
+            # Отрицательный ключ отличает старую позицию от нового WooCommerce ID с тем же номером.
+            items = {-abs(pid): qty for pid, qty in items.items()}
+        return row["request_id"], items
 
 
 def reserve_checkout(telegram_id: int, request_id: str, items: dict[int, int]) -> str:
     snapshot = json.dumps(list(items.items()))
     with _connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT request_id, cart_json FROM pending_checkouts WHERE telegram_id = ?",
+        row = conn.execute("SELECT request_id, cart_json, woo_ids FROM pending_checkouts WHERE telegram_id = ?",
                            (telegram_id,)).fetchone()
+        if row and not row["woo_ids"]:
+            raise ValueError("Legacy checkout requires review")
         if row and dict(json.loads(row["cart_json"])) == items:
             return row["request_id"]
-        conn.execute("INSERT OR REPLACE INTO pending_checkouts VALUES (?, ?, ?)",
+        conn.execute("INSERT OR REPLACE INTO pending_checkouts (telegram_id, request_id, cart_json, woo_ids) VALUES (?, ?, ?, 1)",
                      (telegram_id, request_id, snapshot))
         return request_id
 

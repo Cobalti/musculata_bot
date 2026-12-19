@@ -9,7 +9,7 @@ import requests
 
 
 @pytest.fixture
-def app(monkeypatch, tmp_path):
+def app(monkeypatch, tmp_path, shop):
     settings = {
         "BOT_TOKEN": "123456:unit-test",
         "ADMIN_CHAT_ID": "101",
@@ -54,6 +54,7 @@ def app(monkeypatch, tmp_path):
 
     wsgi = importlib.import_module("wsgi")
     main = wsgi.bot_main
+    shop.sync()
     monkeypatch.setattr(main.payment_test, "DB", str(tmp_path / "payments.db"))
     monkeypatch.setattr(main.payment_test, "USER_ID", 0)
     monkeypatch.setattr(main.payment_test, "TOKEN", "")
@@ -69,3 +70,38 @@ def app(monkeypatch, tmp_path):
     monkeypatch.setattr(main.order_access, "grant_access", Mock(wraps=main.order_access.grant_access))
     monkeypatch.setattr(wsgi.app, "testing", True)
     return wsgi
+
+@pytest.fixture
+def shop(monkeypatch, tmp_path):
+    import catalog_sync
+    import products
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(products, "DB_PATH", tmp_path / "catalog.db")
+    monkeypatch.setenv("MUSCULATA_PACK_IDS", "{}")
+    public = [
+        dict(id=pid, name=f"Fixture {pid}", sku=str(pid), type="simple", parent=0,
+             add_to_cart=dict(minimum=1, maximum=10, multiple_of=1),
+             prices=dict(price="120000", currency_code="RUB", currency_minor_unit=2),
+             categories=[dict(id=72, name="Test")], is_purchasable=True, is_in_stock=True)
+        for pid in (1, 105, 107)
+    ]
+    private = [dict(id=p["id"], role=None, orderable=True, stock_status="instock",
+                    price="1200", sku=p["sku"]) for p in public]
+
+    def get(session, url, **kwargs):
+        assert not kwargs["allow_redirects"]
+        if url == catalog_sync.PUBLIC:
+            assert not kwargs["headers"]
+            return SimpleNamespace(status_code=200, json=lambda: public,
+                                   headers={"X-WP-Total": str(len(public)), "X-WP-TotalPages": "1"})
+        assert url == catalog_sync.PRIVATE and kwargs["headers"]["X-Bot-Token"] == "fixture"
+        return SimpleNamespace(status_code=200, json=lambda: dict(
+            page=1, total_pages=1, total=len(private), items=private))
+
+    def sync():
+        monkeypatch.setenv("X_BOT_TOKEN", "fixture")
+        return catalog_sync.refresh()
+
+    monkeypatch.setattr(requests.Session, "get", get)
+    return SimpleNamespace(public=public, private=private, sync=sync)

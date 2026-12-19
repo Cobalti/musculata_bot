@@ -73,6 +73,8 @@ run_module = local.runpy.run_module
 def check_polling(module, **kwargs):
     assert module == "main" and kwargs == {"run_name": "__main__"}
     import health_check
+    import catalog_sync
+    catalog_sync.start = Mock()
     health_check._check_telegram_api = Mock(return_value=(True, "test"))
     health_check.start_periodic_check = Mock()
     app = run_module(module, **kwargs)

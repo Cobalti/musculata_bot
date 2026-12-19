@@ -1,7 +1,8 @@
 """Reply-клавиатура через telebot и inline-клавиатуры в формате Bot API."""
 
 from telebot import types
-from products import get_page, total_pages, PRODUCTS_BY_ID, CATEGORIES, category_by_index
+import products
+import cart as basket
 from cart import get_cart
 import emoji_ids
 import emoji_ui
@@ -59,14 +60,15 @@ _CATEGORY_EMOJI = {
 def categories_keyboard_dict() -> dict:
     """Клавиатура разделов каталога с эмодзи."""
     rows = []
-    for idx, cat in enumerate(CATEGORIES):
+    catalog = products.current()
+    for idx, cat in sorted(catalog.categories.items(), key=lambda pair: pair[1].casefold()):
         icon = _CATEGORY_EMOJI.get(cat, emoji_ids.SCROLL)
         rows.append([emoji_ui.build_emoji_button(
-            cat, callback_data=f"cat:{idx}:0",
+            cat, callback_data=f"wc_cat:{idx}:0",
             icon_custom_emoji_id=icon,
         )])
     rows.append([emoji_ui.build_emoji_button(
-        "Все товары", callback_data=f"cat:{ALL_CATEGORIES}:0",
+        "Все товары" if catalog.items else "Каталог обновляется", callback_data=f"wc_cat:{ALL_CATEGORIES}:0" if catalog.items else "catlist",
         icon_custom_emoji_id=emoji_ids.SCROLL,
     )])
     # Сундуки доступны из списка категорий.
@@ -79,28 +81,28 @@ def categories_keyboard_dict() -> dict:
 
 def catalog_page_keyboard_dict(page: int, user_id: int, cat_idx: int) -> dict:
     """Кнопки товаров и пагинации. Позиции из корзины помечены."""
-    category = category_by_index(cat_idx) if cat_idx != ALL_CATEGORIES else None
+    page_items, more = products.current().page(cat_idx, page)
     cart_ids = get_cart(user_id)
     rows = []
-    for product in get_page(page, category):
+    for product in page_items:
         in_cart = product["id"] in cart_ids
         # Цену показываем в карточке. Здесь отмечаем позиции из корзины.
-        prefix = "✓ " if in_cart else ""
+        prefix = "Нет в наличии · " if not product["stock"] else ("✓ " if in_cart else "")
         rows.append([emoji_ui.build_emoji_button(
             f"{prefix}{product['name']}",
-            callback_data=f"view:{product['id']}:{page}:{cat_idx}",
+            callback_data=f"wc_view:{product['id']}:{page}:{cat_idx}",
             icon_custom_emoji_id=emoji_ids.SWORD,
         )])
 
     nav_row = []
     if page > 0:
         nav_row.append(emoji_ui.build_emoji_button(
-            "Назад", callback_data=f"cat:{cat_idx}:{page - 1}",
+            "Назад", callback_data=f"wc_cat:{cat_idx}:{page - 1}",
             icon_custom_emoji_id=emoji_ids.SCROLL,
         ))
-    if page < total_pages(category) - 1:
+    if more:
         nav_row.append(emoji_ui.build_emoji_button(
-            "Далее", callback_data=f"cat:{cat_idx}:{page + 1}",
+            "Далее", callback_data=f"wc_cat:{cat_idx}:{page + 1}",
             icon_custom_emoji_id=emoji_ids.SCROLL,
         ))
     if nav_row:
@@ -124,13 +126,19 @@ def product_card_keyboard_dict(product_id: int, page: int, cat_idx: int, user_id
         label = "Взять в оружейную"
         icon = emoji_ids.SWORD
 
+    product = products.current().items.get(product_id)
+    enabled = products.increment(product, qty)
+    if not enabled:
+        label = f"В корзине: {qty} шт. · достигнут лимит" if product and product["stock"] and qty else "Нет в наличии"
+    elif enabled > 1:
+        label = f"Добавить {enabled} шт. · в корзине {qty} шт."
     rows = [
         [emoji_ui.build_emoji_button(
-            label, callback_data=f"add:{product_id}:{page}:{cat_idx}",
+            label, callback_data=f"wc_add:{product_id}:{page}:{cat_idx}" if enabled else "noop",
             icon_custom_emoji_id=icon,
         )],
         [emoji_ui.build_emoji_button(
-            "К каталогу", callback_data=f"cat:{cat_idx}:{page}",
+            "К каталогу", callback_data=f"wc_cat:{cat_idx}:{page}",
             icon_custom_emoji_id=emoji_ids.SCROLL,
         )],
     ]
@@ -187,8 +195,9 @@ def settings_revoke_confirm_keyboard_dict() -> dict:
 
 # ---------- Корзина ----------
 
-def cart_keyboard_dict(user_id: int) -> dict:
+def cart_keyboard_dict(user_id: int, catalog=None) -> dict:
     """Кнопки удаления позиций и оформления заказа."""
+    catalog = catalog or products.current()
     cart = get_cart(user_id)
     rows = []
     for pid, qty in cart.items():
@@ -198,17 +207,17 @@ def cart_keyboard_dict(user_id: int) -> dict:
                 continue
             label, icon = f"Убрать сундук «{pack['name']}» ({qty} шт.)", emoji_ids.SHIELD
         else:
-            product = PRODUCTS_BY_ID.get(pid)
-            if not product:
-                continue
-            label, icon = f"Убрать {product['name']} ({qty} шт.)", emoji_ids.SWORD
+            product = catalog.items.get(pid)
+            name = product["name"] if product else f"позицию №{abs(pid)}"
+            label, icon = f"Убрать {name} ({qty} шт.)", emoji_ids.SWORD
         rows.append([emoji_ui.build_emoji_button(
             label, callback_data=f"remove:{pid}",
             icon_custom_emoji_id=icon,
         )])
     if cart:
+        quote = basket.quote_id(cart, basket._tier_of(user_id), catalog)
         rows.append([emoji_ui.build_emoji_button(
-            "Оформить заказ", callback_data="checkout",
+            "Оформить заказ", callback_data=f"checkout:{quote}",
             icon_custom_emoji_id=emoji_ids.DIAMOND,
         )])
     return emoji_ui.build_emoji_keyboard(rows)
@@ -355,7 +364,7 @@ def packs_list_keyboard_dict(tier_id: int | None = None) -> dict:
 
 
 def pack_detail_keyboard_dict(pack_id: int, user_id: int) -> dict:
-    """Под карточкой сундука: добавить в корзину (доступно всем) и назад."""
+    """Кнопка покупки только для сверенного сундука."""
     qty = get_cart(user_id).get(pack_id, 0)
     if qty > 0:
         label = f"В корзине: {qty} шт. (нажми, чтобы добавить ещё)"
@@ -366,7 +375,8 @@ def pack_detail_keyboard_dict(pack_id: int, user_id: int) -> dict:
 
     return emoji_ui.build_emoji_keyboard([
         [emoji_ui.build_emoji_button(
-            label, callback_data=f"pack_add:{pack_id}",
+            label if pack_id in products.current().packs else "Временно недоступен",
+            callback_data=f"pack_add:{pack_id}" if pack_id in products.current().packs else "noop",
             icon_custom_emoji_id=icon,
         )],
         [emoji_ui.build_emoji_button(
