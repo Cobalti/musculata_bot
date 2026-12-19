@@ -3,6 +3,7 @@ from decimal import Decimal
 from io import BytesIO
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -254,6 +255,55 @@ def test_multiple_pages_and_private_header():
     assert result == [{"id": 1}, {"id": 2}]
     assert all(not c.kwargs["allow_redirects"] for c in session.get.call_args_list)
     assert [c.kwargs["params"]["page"] for c in session.get.call_args_list] == [1, 2]
+
+
+def _image_response(color, tag):
+    buf = BytesIO()
+    image = Image.new("RGBA", (40, 40))
+    image.paste(color, (12, 12, 28, 28))
+    image.save(buf, "PNG")
+    response = Mock(status_code=200, headers={"Content-Type": "image/png", "ETag": tag})
+    response.iter_content.return_value = [buf.getvalue()]
+    return closing(response)
+
+
+def test_refresh_same_url_replaces_telegram_photo(app, monkeypatch):
+    get = Mock(side_effect=[_image_response("red", '"one"'), closing(Mock(status_code=304)),
+                            _image_response("blue", '"two"'), requests.Timeout])
+    monkeypatch.setattr(catalog_photos.requests, "get", get)
+    product = {"photos": [catalog_sync.SITE + "/wp-content/uploads/item.png"]}
+    catalog = SimpleNamespace(items={1: product, 2: product})
+    sent = []
+
+    def sender(photo):
+        if isinstance(photo, str):
+            sent.append(photo)
+            return {"ok": True}
+        with Image.open(photo) as image:
+            assert min(image.getpixel((0, 0))) > 245
+            sent.append(image.getpixel((20, 20)))
+        return {"ok": True, "result": {"photo": [{"file_id": str(len(sent))}]}}
+
+    for _ in range(4):
+        assert catalog_photos.prefetch(catalog) == 1
+        catalog_photos.send(product, "123", sender, None)
+    assert get.call_args_list[1].kwargs["headers"] == {"If-None-Match": '"one"'}
+    assert sent[0][0] > 240 and sent[1] == "1"
+    assert sent[2][2] > 240 and sent[3] == "3"
+    assert get.call_count == 4
+
+
+def test_image_cache_upgrade_preserves_last_good_photo(app, monkeypatch):
+    url = catalog_sync.SITE + "/wp-content/uploads/item.png"
+    with closing(sqlite3.connect(products.DB_PATH)) as db, db:
+        db.execute("CREATE TABLE image_cache(url TEXT PRIMARY KEY, jpeg BLOB, saved REAL)")
+        db.execute("INSERT INTO image_cache VALUES (?, ?, ?)", (url, b"old", time.time()))
+    get = Mock(side_effect=[requests.Timeout, _image_response((0, 0, 0, 0), "bad"),
+                            _image_response("green", "new")])
+    monkeypatch.setattr(catalog_photos.requests, "get", get)
+    assert catalog_photos._photo(url) == b"old"
+    assert catalog_photos._photo(url) == b"old"
+    assert catalog_photos._photo(url).startswith(b"\xff\xd8")
 
 
 def test_images_convert_and_cache_by_bot(app, monkeypatch):
