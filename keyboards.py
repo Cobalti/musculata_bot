@@ -39,33 +39,15 @@ def main_menu() -> types.ReplyKeyboardMarkup:
 
 # ---------- Категории → страница каталога → карточка товара ----------
 
-_CATEGORY_EMOJI = {
-    "Протеин (сывороточный)": emoji_ids.SWORD,
-    "Протеин(казеиновый)": emoji_ids.SWORD,
-    "Гейнеры": emoji_ids.SHIELD,
-    "Креатин": emoji_ids.DIAMOND,
-    "Цинк": emoji_ids.DROP,
-    "L-карнитин": emoji_ids.DROP,
-    "Витамины и минералы": emoji_ids.DIAMOND,
-    "Жирные кислоты (Омега-3)": emoji_ids.DROP,
-    "Предтренировочные комплексы": emoji_ids.POTION_RED,
-    "Углеводы": emoji_ids.SHIELD,
-    "Аргинин (AAKG)": emoji_ids.POTION_BLUE,
-    "Бета-Аланин": emoji_ids.POTION_ORANGE,
-    "Глутамин": emoji_ids.POTION_GREEN,
-    "Цитруллин": emoji_ids.POTION_PURPLE,
-}
-
-
 def categories_keyboard_dict() -> dict:
     """Клавиатура разделов каталога с эмодзи."""
     rows = []
     catalog = products.current()
     for idx, cat in sorted(catalog.categories.items(), key=lambda pair: pair[1].casefold()):
-        icon = _CATEGORY_EMOJI.get(cat, emoji_ids.SCROLL)
+        icon = emoji_ids.category_icon(idx, cat)
         rows.append([emoji_ui.build_emoji_button(
             cat, callback_data=f"wc_cat:{idx}:0",
-            icon_custom_emoji_id=icon,
+            icon_custom_emoji_id=icon, fallback="📜",
         )])
     rows.append([emoji_ui.build_emoji_button(
         "Все товары" if catalog.items else "Каталог обновляется", callback_data=f"wc_cat:{ALL_CATEGORIES}:0" if catalog.items else "catlist",
@@ -91,7 +73,7 @@ def catalog_page_keyboard_dict(page: int, user_id: int, cat_idx: int) -> dict:
         rows.append([emoji_ui.build_emoji_button(
             f"{prefix}{product['name']}",
             callback_data=f"wc_view:{product['id']}:{page}:{cat_idx}",
-            icon_custom_emoji_id=emoji_ids.SWORD,
+            icon_custom_emoji_id=emoji_ids.product_icon(product), fallback="⚔️",
         )])
 
     nav_row = []
@@ -118,15 +100,15 @@ def catalog_page_keyboard_dict(page: int, user_id: int, cat_idx: int) -> dict:
 def product_card_keyboard_dict(product_id: int, page: int, cat_idx: int, user_id: int) -> dict:
     """Кнопки карточки товара. Кнопка добавления показывает количество в корзине."""
     qty = get_cart(user_id).get(product_id, 0)
+    product = products.current().items.get(product_id)
 
     if qty > 0:
         label = f"В корзине: {qty} шт. (нажми, чтобы добавить ещё)"
         icon = emoji_ids.DIAMOND
     else:
         label = "Взять в оружейную"
-        icon = emoji_ids.SWORD
+        icon = emoji_ids.product_icon(product)
 
-    product = products.current().items.get(product_id)
     enabled = products.increment(product, qty)
     if not enabled:
         label = f"В корзине: {qty} шт. · достигнут лимит" if product and product["stock"] and qty else "Нет в наличии"
@@ -135,7 +117,7 @@ def product_card_keyboard_dict(product_id: int, page: int, cat_idx: int, user_id
     rows = [
         [emoji_ui.build_emoji_button(
             label, callback_data=f"wc_add:{product_id}:{page}:{cat_idx}" if enabled else "noop",
-            icon_custom_emoji_id=icon,
+            icon_custom_emoji_id=icon, fallback="⚔️",
         )],
         [emoji_ui.build_emoji_button(
             "К каталогу", callback_data=f"wc_cat:{cat_idx}:{page}",
@@ -209,10 +191,10 @@ def cart_keyboard_dict(user_id: int, catalog=None) -> dict:
         else:
             product = catalog.items.get(pid)
             name = product["name"] if product else f"позицию №{abs(pid)}"
-            label, icon = f"Убрать {name} ({qty} шт.)", emoji_ids.SWORD
+            label, icon = f"Убрать {name} ({qty} шт.)", emoji_ids.product_icon(product)
         rows.append([emoji_ui.build_emoji_button(
             label, callback_data=f"remove:{pid}",
-            icon_custom_emoji_id=icon,
+            icon_custom_emoji_id=icon, fallback="⚔️",
         )])
     if cart:
         quote = basket.quote_id(cart, basket._tier_of(user_id), catalog)

@@ -3,6 +3,8 @@
 import json
 import logging
 import os
+import emoji_ids as icons
+
 if os.environ.get("MUSCULATA_TRANSIT") == "1":
     import telegram_transport as requests
 else:
@@ -12,6 +14,26 @@ logger = logging.getLogger("emoji_ui")
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN")
 API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
+_PLAIN = {
+    icons.SWORD: "⚔️", icons.SHIELD: "🛡️", icons.SCROLL: "📜", icons.DIAMOND: "💎",
+    icons.DROP: "💧", icons.GHOST: "👻", icons.NEWS: "🗞️", icons.PENCIL: "✏️",
+    icons.DAGGER: "🗡️", icons.EMERALD: "💚", icons.BOX_BASIC: "📦",
+    icons.BOX_MEDIUM: "🎁", icons.BOX_PREMIUM: "👑",
+    icons.POTION_RED: "🔴", icons.POTION_BLUE: "🔵", icons.POTION_ORANGE: "🟠",
+    icons.POTION_GREEN: "🟢", icons.POTION_PURPLE: "🟣",
+}
+
+
+def _custom(icon):
+    return icon in _PLAIN and os.getenv("MUSCULATA_CUSTOM_EMOJI") == "1"
+
+
+def icon_html(icon, fallback=""):
+    symbol = _PLAIN.get(icon, fallback)
+    if _custom(icon):
+        return f'<tg-emoji emoji-id="{icon}">{symbol}</tg-emoji>'
+    return symbol
 
 
 def send_message_with_emoji(chat_id: int, html_text: str, reply_markup: dict | None = None) -> dict:
@@ -84,15 +106,17 @@ def send_photo_with_emoji(chat_id: int, photo_file, caption_html: str,
 
 
 def build_emoji_button(text: str, callback_data: str | None = None, url: str | None = None,
-                        icon_custom_emoji_id: str | None = None) -> dict:
+                        icon_custom_emoji_id: str | None = None, fallback: str = "") -> dict:
     """Собирает словарь inline-кнопки для Telegram Bot API."""
     button = {"text": text}
     if callback_data:
         button["callback_data"] = callback_data
     if url:
         button["url"] = url
-    if icon_custom_emoji_id:
+    if _custom(icon_custom_emoji_id):
         button["icon_custom_emoji_id"] = icon_custom_emoji_id
+    elif symbol := _PLAIN.get(icon_custom_emoji_id, fallback):
+        button["text"] = f"{symbol} {text}"
     return button
 
 

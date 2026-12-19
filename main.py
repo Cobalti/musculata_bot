@@ -231,7 +231,7 @@ def handle_catalog_button(message):
     show_content(
         message.chat.id,
         message.from_user.id,
-        f'<tg-emoji emoji-id="{emoji_ids.SCROLL}">📜</tg-emoji> Выбери категорию снаряжения:',
+        f'{emoji_ui.icon_html(emoji_ids.SCROLL)} Выбери категорию снаряжения:',
         reply_markup=keyboards.categories_keyboard_dict(),
         parse_mode="HTML",
     )
@@ -244,7 +244,7 @@ def handle_catlist(call):
     emoji_ui.edit_message_with_emoji(
         call.message.chat.id,
         call.message.message_id,
-        f'<tg-emoji emoji-id="{emoji_ids.SCROLL}">📜</tg-emoji> Выбери категорию снаряжения:',
+        f'{emoji_ui.icon_html(emoji_ids.SCROLL)} Выбери категорию снаряжения:',
         reply_markup=keyboards.categories_keyboard_dict(),
     )
 
@@ -418,7 +418,7 @@ def handle_category_page(call):
         show_content(call.message.chat.id, call.from_user.id, "Выбери категорию заново:",
                      reply_markup=keyboards.categories_keyboard_dict())
         return
-    _sc = f'<tg-emoji emoji-id="{emoji_ids.SCROLL}">📜</tg-emoji>'
+    _sc = emoji_ui.icon_html(emoji_ids.SCROLL)
     header = f"{_sc} Категория: {escape(category_name)}" if category_name else f"{_sc} Все товары:"
 
     if page == 0:
@@ -454,8 +454,8 @@ def handle_view_product(call):
         pass
 
     lines = [
-        f'<tg-emoji emoji-id="{emoji_ids.SWORD}">⚔️</tg-emoji> <b>{escape(product["name"][:150])}</b>',
-        f'<tg-emoji emoji-id="{emoji_ids.DIAMOND}">💎</tg-emoji> Цена: <b>{product["price"]} ₽</b>',
+        f'{emoji_ui.icon_html(emoji_ids.product_icon(product), "⚔️")} <b>{escape(product["name"][:150])}</b>',
+        f'{emoji_ui.icon_html(emoji_ids.DIAMOND)} Цена: <b>{product["price"]} ₽</b>',
     ]
     if product["brand"]:
         lines.append(f'Бренд: {escape(product["brand"][:80])}')

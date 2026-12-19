@@ -45,8 +45,10 @@ def checkout(main):
     return main.keyboards.cart_keyboard_dict(101)["inline_keyboard"][-1][0]["callback_data"]
 
 
-def test_catalog_to_checkout(buyer, shop, monkeypatch):
+@pytest.mark.parametrize("custom", ["0", "1"])
+def test_catalog_to_checkout(buyer, shop, monkeypatch, custom):
     main = buyer
+    monkeypatch.setenv("MUSCULATA_CUSTOM_EMOJI", custom)
     shop.public[1].update(name="A & B", short_description="<p>Info &amp; usage</p>",
                           brands=[{"name": "Brand"}], categories=[{"id": 13, "name": "Sport"}])
     shop.sync()
@@ -56,9 +58,10 @@ def test_catalog_to_checkout(buyer, shop, monkeypatch):
     main.handle_catalog_button(SimpleNamespace(
         from_user=callback("").from_user, chat=callback("").message.chat, message_id=4))
     categories = main.show_content.call_args.kwargs["reply_markup"]["inline_keyboard"]
-    category = next(row[0] for row in categories if row[0]["text"] == "Sport")
+    category = next(row[0] for row in categories if row[0]["text"] == "📜 Sport")
     main.handle_category_page(callback(category["callback_data"]))
     view = main.edit_or_resend.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]
+    assert view["text"] == "⚔️ A & B" and "icon_custom_emoji_id" not in view
     main.handle_view_product(callback(view["callback_data"]))
     caption = photo.call_args.kwargs["caption_html"]
     assert "A &amp; B" in caption and "Brand" in caption and "Info &amp; usage" in caption
@@ -74,6 +77,53 @@ def test_catalog_to_checkout(buyer, shop, monkeypatch):
                                               promotions="TELEGRAM10", request_id="order-tg-abc")
     assert not main.cart.get_cart(101)
     assert main.orders_db.get_user_orders(101)[0]["site_order_id"] == 17
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_emoji_payloads_and_catalog_refresh(buyer, shop, monkeypatch, custom):
+    main = buyer
+    monkeypatch.delenv("MUSCULATA_CUSTOM_EMOJI", raising=False)
+    if custom:
+        monkeypatch.setenv("MUSCULATA_CUSTOM_EMOJI", "1")
+    shop.public[1]["categories"] = [{"id": 279, "name": "Цинк"}]
+    shop.sync()
+    post = Mock(return_value=Mock(json=Mock(return_value={"ok": True, "result": {"message_id": 1}})))
+    monkeypatch.setattr(requests, "post", post)
+
+    def check(button, action, icon, plain):
+        assert button["callback_data"] == action
+        if custom:
+            assert button["icon_custom_emoji_id"] == icon
+            assert not button["text"].startswith(plain)
+        else:
+            assert "icon_custom_emoji_id" not in button
+            assert button["text"].startswith(plain + " ")
+
+    categories = main.keyboards.categories_keyboard_dict()["inline_keyboard"]
+    zinc = next(row[0] for row in categories if row[0]["callback_data"] == "wc_cat:279:0")
+    check(zinc, "wc_cat:279:0", main.emoji_ids.DROP, "💧")
+    main.handle_category_page(callback("wc_cat:279:0"))
+    button = main.edit_or_resend.call_args.kwargs["reply_markup"]["inline_keyboard"][0][0]
+    check(button, "wc_view:105:0:279", main.emoji_ids.SWORD, "⚔️")
+    main.handle_view_product(callback(button["callback_data"]))
+    data = post.call_args.kwargs["data"]
+    assert data["parse_mode"] == "HTML"
+    assert ("<tg-emoji" in data["caption"]) == custom
+    assert "⚔️" in data["caption"] and "💎" in data["caption"]
+    add = json.loads(data["reply_markup"])["inline_keyboard"][0][0]
+    check(add, "wc_add:105:0:279", main.emoji_ids.SWORD, "⚔️")
+    main.handle_add_to_cart(callback(add["callback_data"]))
+    updated = post.call_args.kwargs["json"]["reply_markup"]["inline_keyboard"][0][0]
+    check(updated, "wc_add:105:0:279", main.emoji_ids.DIAMOND, "💎")
+    assert ("<tg-emoji" in main.cart.cart_text(101)) == custom
+    quote = checkout(main)
+    shop.public[1]["categories"][0]["name"] = "Новое название"
+    shop.sync()
+    assert checkout(main) == quote
+    assert main.emoji_ids.category_icon(279, "Новое название") == main.emoji_ids.DROP
+    assert main.emoji_ids.category_icon(999, "  КРЕАТИН В ПОРОШКЕ  ") == main.emoji_ids.DIAMOND
+    main.handle_remove_item(callback("remove:105"))
+    assert not main.cart.get_cart(101)
 
 
 def test_price_change_requires_confirmation(buyer, shop):

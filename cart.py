@@ -130,12 +130,12 @@ def cart_total(user_id: int) -> int:
 
 
 def cart_text(user_id: int, catalog=None) -> str:
-    """HTML-текст корзины с кастомными эмодзи."""
+    """HTML-текст корзины."""
     import emoji_ids as _e
+    from emoji_ui import icon_html
 
-    _sword = f'<tg-emoji emoji-id="{_e.SWORD}">⚔️</tg-emoji>'
-    _shield = f'<tg-emoji emoji-id="{_e.SHIELD}">🛡</tg-emoji>'
-    _diamond = f'<tg-emoji emoji-id="{_e.DIAMOND}">💎</tg-emoji>'
+    _shield = icon_html(_e.SHIELD)
+    _diamond = icon_html(_e.DIAMOND)
 
     catalog = catalog or products.current()
     cart = get_cart(user_id)
@@ -154,7 +154,7 @@ def cart_text(user_id: int, catalog=None) -> str:
             lines.append(f"{_shield} Позиция №{abs(item_id)} · {qty} шт. Выбери товар заново в каталоге.")
             continue
         pack = packs.get_pack(item_id)
-        icon = _shield if pack else _sword
+        icon = _shield if pack else icon_html(_e.product_icon(item), "⚔️")
         if not pack and not item["stock"]:
             lines.append(f"{icon} {escape(item['name'])} · нет в наличии")
             continue
